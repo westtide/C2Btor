@@ -68,6 +68,11 @@ public:
   void create_states();
   void finish_initialization();
   void begin(unsigned pc, btor2_nid_t guard);
+  // CFG hints are valid only while lowering one source instruction. They are
+  // deliberately separate from unconditional immutable-term tag caches.
+  void clear_instruction_tag_hints();
+  void hint_instruction_pointer(btor2_nid_t, const std::set<unsigned> &);
+  void hint_instruction_allocation(const std::set<unsigned> &);
   void end();
   void finish();
   btor2_nid_t base(unsigned tag);
@@ -167,6 +172,12 @@ private:
   // Absence means unknown: runtime pointer states always retain full dispatch.
   using tag_sett = std::set<mp_integer>;
   std::map<btor2_nid_t, tag_sett> pointer_tags, identity_tags;
+  std::map<btor2_nid_t, tag_sett> instruction_pointer_tags;
+  std::map<btor2_nid_t, tag_sett> instruction_identity_tags;
+  tag_sett instruction_allocation_tags;
+  std::size_t instruction_tag_bindings = 0, instruction_tag_scopes = 0;
+  mutable std::size_t instruction_dispatch_pruned = 0;
+  mutable std::size_t immutable_dispatch_pruned = 0;
   bool may_select_object(btor2_nid_t term, unsigned tag, bool pointer) const;
   btor2_nid_t byte_address(btor2_nid_t pointer, unsigned delta);
   void create_object_states();

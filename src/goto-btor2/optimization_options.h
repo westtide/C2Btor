@@ -14,6 +14,9 @@ struct btor2_optimization_optionst
   bool array_blocks = false;
   bool array_loop_summary = false;
   bool scalar_loop_summary = false;
+  bool array_pointwise = true;
+  bool polynomial_invariants = false;
+  bool range_cast_lifting = false;
 };
 
 #endif

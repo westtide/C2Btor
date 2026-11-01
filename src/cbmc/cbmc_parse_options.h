@@ -61,10 +61,15 @@ class optionst;
   "(goto-btor2-scalar-slice):" \
   "(goto-btor2-optimize-state)(goto-btor2-no-optimize-state)" \
   "(goto-btor2-logical-arrays)" \
+  "(goto-btor2-no-native-index-reduction)" \
+  "(goto-btor2-no-pointer-tag-pruning)" \
   "(goto-btor2-scalar-blocks)" \
   "(goto-btor2-no-scalar-blocks)" \
   "(goto-btor2-array-blocks)" \
   "(goto-btor2-array-loop-summary)" \
+  "(goto-btor2-no-array-pointwise)" \
+  "(goto-btor2-polynomial-invariants)" \
+  "(goto-btor2-range-cast-lifting)" \
   "(goto-btor2-scalar-loop-summary)" \
   "(goto-btor2-no-array-optimizations)" \
   "(goto-btor2-symbolic-heap)" \
@@ -118,7 +123,8 @@ public:
   /// This function sets up the default analysis checks as discussed
   /// in RFC https://github.com/diffblue/cbmc/issues/7975.
   static void set_default_analysis_flags(optionst &, const bool enabled);
-  static bool process_goto_program(goto_modelt &, const optionst &, messaget &);
+  static bool process_goto_program(
+    goto_modelt &, const optionst &, messaget &, bool *inconclusive = nullptr);
 
   static int get_goto_program(
     goto_modelt &,

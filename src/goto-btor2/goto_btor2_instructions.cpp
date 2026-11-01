@@ -129,6 +129,7 @@ void goto_to_btor2_convertert::process_instructions()
     info.pc_guard = at_loc;
     expr_converter.clear_caches();
     memory.begin(loc, at_loc);
+    memory.begin_instruction(instr);
 
     // 根据指令类型分派处理
     switch(instr.type())
@@ -297,6 +298,12 @@ void goto_to_btor2_convertert::process_function_call(
   const goto_programt::instructiont &instr)
 {
   const exprt &function = instr.call_function();
+  if(function.id() == ID_symbol &&
+     to_symbol_expr(function).get_identifier() == "__VERIFIER_nondet_memory")
+  {
+    conversion_error("Unsupported unlowered __VERIFIER_nondet_memory call");
+    return;
+  }
   if(is_verifier_nondet_function(function))
   {
     const exprt &lhs = instr.call_lhs();
@@ -306,8 +313,11 @@ void goto_to_btor2_convertert::process_function_call(
       return;
     }
     if(memory.assign(
-         lhs, side_effect_expr_nondett(lhs.type(), instr.source_location())))
+         lhs, side_effect_expr_nondett(lhs.type(), instr.source_location()),
+         &locations[loc].value_node))
     {
+      if(locations[loc].value_node)
+        locations[loc].value_sort = expr_converter.convert_type(lhs.type());
       add_pc_fallthrough(loc, at_loc);
       return;
     }

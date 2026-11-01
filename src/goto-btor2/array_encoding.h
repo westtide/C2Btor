@@ -29,9 +29,15 @@ struct array_encoding_optionst
   // Explicitly permit native object Arrays where pure BV cannot represent an
   // allocation. Other objects/logical arrays retain their selected backend.
   bool symbolic_heap_bv_array_fallback = false;
-  // Remove duplicate dynamic seeds and use 64-bit cells only with a CFG
+  // Remove duplicate dynamic seeds and use 32/64-bit cells only with a CFG
   // alignment/uniform-access certificate; otherwise preserve byte Arrays.
   bool symbolic_heap_compact = false;
+  // Project unobservable native-Array indices using conservative declaration
+  // extent bounds. Source index arithmetic and validity checks retain width.
+  bool native_index_reduction = true;
+  // Per-instruction may-tag analysis only removes impossible dispatch arms;
+  // runtime pointers and all access/lifetime guards retain their semantics.
+  bool pointer_tag_pruning = true;
 };
 
 #endif

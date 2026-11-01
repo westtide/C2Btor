@@ -58,6 +58,9 @@ def run(args):
                     "--memory", "object", "--array", "array",
                     "--goto-btor2-out", str(model), "--goto-btor2-map-out", str(mapping)],
                     capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+        if conversion.returncode == 5:  # CPROVER_EXIT_VERIFICATION_INCONCLUSIVE
+            print((conversion.stdout + conversion.stderr)[-4000:], file=sys.stderr)
+            return "UNKNOWN"
         if conversion.returncode:
             raise ValueError("C2BTOR conversion failed: " + (conversion.stderr or conversion.stdout)[-4000:])
         value = json.loads(mapping.read_text())
@@ -83,13 +86,12 @@ def run(args):
             except Exception as error:
                 raise ValueError("Carat Unsafe; violation witness delivery failed: " + str(error)) from error
             return "FALSE(unreach-call)"
-        # This is the existing weak Safe writer. Its invariant='1' is not a
-        # separately verified proof. Arrays competition categories need no Safe
-        # invariant; retaining this baseline also supports other categories.
+        # Export an empty correctness witness only after unbounded Safe.
+        # Independent validators still need to establish the safety property.
         with tempfile.TemporaryDirectory(prefix="c2btor-safe-") as safe:
             candidate = generate_weak(model, mapping, safe, result="Safe")
             publish_file(output, candidate)
-        print("Correctness witness: dummy invariant 1; independent validation not claimed", file=sys.stderr)
+        print("Correctness witness: empty invariant set; independent validation not claimed", file=sys.stderr)
         return "TRUE"
 
 

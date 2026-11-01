@@ -22,6 +22,7 @@ Author: Daniel Kroening, kroening@kroening.com
 #include <util/version.h>
 
 #include <goto-programs/initialize_goto_model.h>
+#include <goto-programs/compute_called_functions.h>
 #include <goto-programs/goto_inline.h>
 #include <goto-programs/loop_ids.h>
 #include <goto-programs/process_goto_program.h>
@@ -696,10 +697,15 @@ int cbmc_parse_optionst::doit()
      cmdline.isset("goto-btor2-optimize-state") ||
      cmdline.isset("goto-btor2-no-optimize-state") ||
      cmdline.isset("goto-btor2-logical-arrays") ||
+     cmdline.isset("goto-btor2-no-native-index-reduction") ||
+     cmdline.isset("goto-btor2-no-pointer-tag-pruning") ||
      cmdline.isset("goto-btor2-scalar-blocks") ||
      cmdline.isset("goto-btor2-no-scalar-blocks") ||
      cmdline.isset("goto-btor2-array-blocks") ||
      cmdline.isset("goto-btor2-array-loop-summary") ||
+     cmdline.isset("goto-btor2-no-array-pointwise") ||
+     cmdline.isset("goto-btor2-polynomial-invariants") ||
+     cmdline.isset("goto-btor2-range-cast-lifting") ||
      cmdline.isset("goto-btor2-scalar-loop-summary") ||
      cmdline.isset("goto-btor2-no-array-optimizations") ||
      cmdline.isset("goto-btor2-symbolic-heap") ||
@@ -732,6 +738,10 @@ int cbmc_parse_optionst::doit()
   }
   array_encoding.bitvectors = array_mode == "bv";
   array_encoding.mixed = array_mode == "mixed";
+  array_encoding.native_index_reduction =
+    !cmdline.isset("goto-btor2-no-native-index-reduction");
+  array_encoding.pointer_tag_pruning =
+    !cmdline.isset("goto-btor2-no-pointer-tag-pruning");
 
   // Native-Array storage is the user-visible request; the certified array
   // pipeline is part of that representation, not a separate tuning decision.
@@ -1234,7 +1244,10 @@ int cbmc_parse_optionst::doit()
           scalar_blocks,
           array_blocks,
           array_loop_summary,
-          scalar_loop_summary}))
+          scalar_loop_summary,
+          !cmdline.isset("goto-btor2-no-array-pointwise"),
+          cmdline.isset("goto-btor2-polynomial-invariants"),
+          cmdline.isset("goto-btor2-range-cast-lifting")}))
     {
       // The output streams are opened before conversion; a rejected conversion
       // would leave empty model/map files whose existence could be mistaken
@@ -1460,8 +1473,10 @@ int cbmc_parse_optionst::get_goto_program(
     return CPROVER_EXIT_SUCCESS;
   }
 
-  if(cbmc_parse_optionst::process_goto_program(goto_model, options, log))
-    return CPROVER_EXIT_INTERNAL_ERROR;
+  bool inconclusive = false;
+  if(cbmc_parse_optionst::process_goto_program(goto_model, options, log, &inconclusive))
+    return inconclusive ? CPROVER_EXIT_VERIFICATION_INCONCLUSIVE
+                        : CPROVER_EXIT_INTERNAL_ERROR;
 
   if(cmdline.isset("validate-goto-model"))
   {
@@ -1515,7 +1530,8 @@ void cbmc_parse_optionst::preprocessing(const optionst &options)
 bool cbmc_parse_optionst::process_goto_program(
   goto_modelt &goto_model,
   const optionst &options,
-  messaget &log)
+  messaget &log,
+  bool *inconclusive)
 {
   // Remove inline assembler; this needs to happen before
   // adding the library.
@@ -1541,6 +1557,39 @@ bool cbmc_parse_optionst::process_goto_program(
   // Common removal of types and complex constructs
   if(::process_goto_program(goto_model, options, log))
     return true;
+
+  if(options.get_bool_option("goto-btor2"))
+  {
+    // The CBMC library implements these calls using a zero return and a
+    // "requires instrumentation" assertion followed by assume(false). They
+    // cannot be used as source semantics, especially when library assertions
+    // are disabled. Detect them before inlining erases the calls and before
+    // opening either requested output file. Follow CBMC's entry-point call
+    // graph so unused helpers do not make an otherwise supported task unknown.
+    const auto called = compute_called_functions(goto_model);
+    const std::set<irep_idt> nonlocal{
+      "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp",
+      "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
+      "__builtin_setjmp", "__builtin_longjmp", "__builtin_sigsetjmp",
+      "__builtin_update_setjmp_buf", "_setjmpex"};
+    for(const auto &name : nonlocal)
+    {
+      if(!called.count(name))
+        continue;
+      const auto function = goto_model.goto_functions.function_map.find(name);
+      if(function != goto_model.goto_functions.function_map.end() &&
+         function->second.body_available() &&
+         id2string(function->second.body.instructions.front().source_location().get_file())
+           .find("<builtin-library-") != 0)
+        continue; // An actual task-defined body keeps its ordinary semantics.
+      log.status() << "Unsupported nonlocal jump operation: " << name
+                   << "; setjmp/longjmp semantics are not modeled" << messaget::eom;
+      log.result() << "Conversion result: UNKNOWN" << messaget::eom;
+      if(inconclusive)
+        *inconclusive = true;
+      return true;
+    }
+  }
 
   if(options.get_bool_option("goto-btor2"))
   {
@@ -1704,15 +1753,20 @@ void cbmc_parse_optionst::help()
     " {y--goto-btor2-optimize-state} \t optimize before capacity planning and prune unobservable model states (default: on)\n"
     " {y--goto-btor2-no-optimize-state} \t disable state pruning for comparison\n"
     " {y--goto-btor2-logical-arrays} \t separate certified element-only arrays from byte object memory (default: on for array|mixed)\n"
+    " {y--goto-btor2-no-native-index-reduction} \t retain full-width native Array storage indexes (ablation; full-width access guards are always preserved)\n"
+    " {y--goto-btor2-no-pointer-tag-pruning} \t disable per-instruction pointer object dispatch pruning (ablation)\n"
     " {y--goto-btor2-scalar-blocks} \t merge scalar loop bodies and assertion-ending blocks; omit block-local scalar states (default: on; disable with --goto-btor2-no-scalar-blocks)\n"
     " {y--goto-btor2-array-blocks} \t merge certified logical-array accesses using block-local storage versions (default: on for array|mixed; requires logical arrays and scalar blocks)\n"
     " {y--goto-btor2-array-loop-summary} \t summarize certified complete constant/nondet fills and same-index copies; propagate uniform values and array equality (default: on for array|mixed with object memory)\n"
+    " {y--goto-btor2-no-array-pointwise} \t disable exact pointwise Array value propagation (ablation)\n"
+    " {y--goto-btor2-polynomial-invariants} \t prove and prune exact scalar BV polynomial invariants (experimental; default: off)\n"
+    " {y--goto-btor2-range-cast-lifting} \t lift widening casts only after a typed no-wrap range certificate (experimental; default: off)\n"
     " {y--goto-btor2-scalar-loop-summary} \t summarize certified finite empty loops and integer constant reductions; preserve counter exits (default: on for array|mixed)\n"
     " {y--goto-btor2-symbolic-heap} \t record typed allocation byte expressions and allocation-time size snapshots (default: on for array|mixed with object memory)\n"
     " {y--goto-btor2-symbolic-heap-arrays} \t use fixed-domain object-local Arrays for symbolic allocation capacities (default: on for array|mixed with object memory)\n"
     " {y--goto-btor2-symbolic-heap-wide-offsets} \t retain full machine-width offsets with hidden object tags; reject unsupported pointer serialization (default: on for array|mixed with object memory)\n"
     " {y--goto-btor2-symbolic-heap-bv-array-fallback} \t explicitly allow native Arrays for dynamic objects unrepresentable in pure BV (default: off; requires symbolic heap Arrays)\n"
-    " {y--goto-btor2-symbolic-heap-compact} \t remove duplicate symbolic heap seeds; certify aligned uniform 64-bit cells or retain bytes (default: on for array|mixed with object memory)\n"
+    " {y--goto-btor2-symbolic-heap-compact} \t remove duplicate symbolic heap seeds; certify aligned uniform 32/64-bit cells or retain bytes (default: on for array|mixed with object memory)\n"
     " {y--goto-btor2-lbe} \t merge acyclic scalar instructions and branches (default: on; disable with --goto-btor2-no-lbe)\n"
     " {y--goto-btor2-slice-property} \t property-slice GotoIR (default: on; disable with --goto-btor2-no-slice-property; SAFE transfers, SAT needs replay)\n"
     " {y--memory-object-max-bytes} {uN} \t explicit per-object byte limit (default: automatic; exceeding rejects)\n"

@@ -1094,7 +1094,8 @@ void goto_convertt::do_function_call_symbol(
   }
   else if(
     identifier.starts_with("nondet_") ||
-    identifier.starts_with("__VERIFIER_nondet_"))
+    (identifier.starts_with("__VERIFIER_nondet_") &&
+     identifier != "__VERIFIER_nondet_memory"))
   {
     // make it a side effect if there is an LHS
     if(lhs.is_nil())

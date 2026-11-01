@@ -256,6 +256,7 @@ void goto_to_btor2_convertert::process_block(const std::vector<unsigned> &block)
     if(optimizations.array_blocks)
       memory.logical_arrays.set_location(loc);
     const auto &instruction = *info.instruction;
+    memory.begin_instruction(instruction);
     if(instruction.is_decl())
     {
       const auto id = instruction.decl_symbol().get_identifier();

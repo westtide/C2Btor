@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,31 @@ memory_capacity_boundst infer_memory_capacity(
   const namespacet &ns,
   const std::map<irep_idt, exprt> &object_sizes,
   bool collect_condition_intervals = false);
+
+using scalar_point_range_queriest = std::map<
+  const goto_programt::instructiont *,
+  std::vector<exprt>>;
+using scalar_point_range_mapt = std::map<
+  const goto_programt::instructiont *,
+  std::map<exprt, std::pair<mp_integer, mp_integer>>>;
+
+struct scalar_point_range_reportt
+{
+  scalar_point_range_mapt intervals;
+  std::string skipped_reason;
+};
+
+/// Read-only machine intervals immediately before the requested instructions.
+/// A deliberately restricted pure scalar subset is validated before reusing
+/// the capacity analysis: no aliases, volatile/atomic/C-bool values, calls,
+/// unsupported operations or embedded samples/effects. Missing results supply
+/// no fact. ASSERT is never a premise. Intervals describe machine values, so a
+/// consumer must separately check mathematical intermediate ranges to prove
+/// that an arithmetic operation did not wrap. Never instruments the program.
+scalar_point_range_reportt infer_scalar_point_ranges(
+  const goto_programt &,
+  const namespacet &,
+  const scalar_point_range_queriest &);
 
 // Analysis-copy annotation; never attached to the emitted GotoIR.
 constexpr const char *C2BTOR_ALLOCATION_MULTIPLIER =

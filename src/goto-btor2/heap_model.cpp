@@ -197,11 +197,15 @@ void heap_modelt::plan_capacity(const goto_programt &program)
   if(array_encoding.symbolic_heap_compact && symbolic_allocation_storage)
   {
     symbolic_cells = certify_symbolic_heap_cells(program, ns);
-    if(symbolic_cells.word64 && offset_bits <= 3)
+    const unsigned cell_shift = symbolic_cells.cell_bytes == 8 ? 3u : 2u;
+    if(symbolic_cells.cell_bytes && offset_bits <= cell_shift)
     {
+      const auto cell_bits = symbolic_cells.cell_bytes * byte_bits;
+      symbolic_cells.cell_bytes = 0;
       symbolic_cells.word64 = false;
       symbolic_cells.reason =
-        "object offset domain is too narrow for an indexed 64-bit cell";
+        "object offset domain is too narrow for an indexed " +
+        std::to_string(cell_bits) + "-bit cell";
     }
   }
   if(has_dynamic_allocations && !capacity_bounds.allocation_complete &&
@@ -467,10 +471,48 @@ btor2_nid_t heap_modelt::base(unsigned t)
 btor2_nid_t heap_modelt::tag(btor2_nid_t p)
 {
   const auto result = b.slice(tag_sort, p, pointer_value_bits - 1, offset_bits);
+  const auto scoped = instruction_pointer_tags.find(p);
+  if(scoped != instruction_pointer_tags.end())
+  {
+    instruction_identity_tags[result] = scoped->second;
+    return result;
+  }
   const auto known = pointer_tags.find(p);
   if(known != pointer_tags.end())
     identity_tags[result] = known->second;
   return result;
+}
+
+void heap_modelt::clear_instruction_tag_hints()
+{
+  instruction_pointer_tags.clear();
+  instruction_identity_tags.clear();
+  instruction_allocation_tags.clear();
+}
+
+void heap_modelt::hint_instruction_pointer(
+  btor2_nid_t node, const std::set<unsigned> &tags)
+{
+  if(!node || tags.empty())
+    return;
+  if(instruction_pointer_tags.empty() && instruction_identity_tags.empty() &&
+     instruction_allocation_tags.empty())
+    ++instruction_tag_scopes;
+  auto &hint = instruction_pointer_tags[node];
+  for(const auto tag : tags)
+    hint.insert(mp_integer(tag));
+  ++instruction_tag_bindings;
+}
+
+void heap_modelt::hint_instruction_allocation(const std::set<unsigned> &tags)
+{
+  if(tags.empty())
+    return;
+  if(instruction_pointer_tags.empty() && instruction_identity_tags.empty() &&
+     instruction_allocation_tags.empty())
+    ++instruction_tag_scopes;
+  for(const auto tag : tags)
+    instruction_allocation_tags.insert(mp_integer(tag));
 }
 
 bool heap_modelt::may_select_object(
@@ -478,9 +520,23 @@ bool heap_modelt::may_select_object(
   unsigned identity,
   bool pointer) const
 {
+  const auto &scoped = pointer ? instruction_pointer_tags
+                               : instruction_identity_tags;
+  const auto instruction = scoped.find(term);
+  if(instruction != scoped.end())
+  {
+    const bool possible = instruction->second.count(mp_integer(identity));
+    if(!possible)
+      ++instruction_dispatch_pruned;
+    return possible;
+  }
   const auto &known = pointer ? pointer_tags : identity_tags;
   const auto found = known.find(term);
-  return found == known.end() || found->second.count(mp_integer(identity));
+  const bool possible =
+    found == known.end() || found->second.count(mp_integer(identity));
+  if(!possible)
+    ++immutable_dispatch_pruned;
+  return possible;
 }
 
 btor2_nid_t heap_modelt::byte_address(btor2_nid_t p, unsigned delta)
@@ -488,8 +544,9 @@ btor2_nid_t heap_modelt::byte_address(btor2_nid_t p, unsigned delta)
   if(uses_wide_pointer_offsets())
     return add_offset(p, b.constd(size_sort, delta));
   const auto result = b.add(pointer_sort, p, b.constd(pointer_sort, delta));
+  const auto scoped = instruction_pointer_tags.find(p);
   const auto known = pointer_tags.find(p);
-  if(known != pointer_tags.end())
+  if(scoped != instruction_pointer_tags.end() || known != pointer_tags.end())
   {
     // This is full-pointer modular addition, unlike add_offset below. Keep
     // both possible carries out of the offset, including tag wraparound.
@@ -500,13 +557,19 @@ btor2_nid_t heap_modelt::byte_address(btor2_nid_t p, unsigned delta)
                                    << (pointer_bits - offset_bits);
     const mp_integer advance = mp_integer(delta) / offset_modulus;
     const bool may_carry = mp_integer(delta) % offset_modulus != 0;
-    auto &tags = pointer_tags[result];
-    for(const auto &identity : known->second)
+    const auto source_tags = scoped != instruction_pointer_tags.end()
+                               ? scoped->second : known->second;
+    tag_sett tags;
+    for(const auto &identity : source_tags)
     {
       tags.insert((identity + advance) % tag_modulus);
       if(may_carry)
         tags.insert((identity + advance + 1) % tag_modulus);
     }
+    if(scoped != instruction_pointer_tags.end())
+      instruction_pointer_tags[result] = std::move(tags);
+    else
+      pointer_tags[result] = std::move(tags);
   }
   return result;
 }
@@ -533,6 +596,7 @@ btor2_nid_t heap_modelt::is_dynamic(btor2_nid_t p)
 
 void heap_modelt::begin(unsigned pc, btor2_nid_t guard)
 {
+  clear_instruction_tag_hints();
   current_pc = pc;
   current_guard = guard;
   path_guard = b.one(bool_sort);
@@ -546,6 +610,7 @@ void heap_modelt::end()
     if(u.local != u.state)
       u.next = b.ite(u.sort, current_guard, u.local, u.next);
   current_guard = 0;
+  clear_instruction_tag_hints();
 }
 
 void heap_modelt::finish()
@@ -560,6 +625,12 @@ btor2_nid_t heap_modelt::add_offset(btor2_nid_t p, btor2_nid_t delta)
   const auto narrowed = b.add(
     offset_sort, offset(p), b.slice(offset_sort, delta, offset_bits - 1, 0));
   const auto result = b.concat(pointer_sort, tag(p), narrowed);
+  const auto scoped = instruction_pointer_tags.find(p);
+  if(scoped != instruction_pointer_tags.end())
+  {
+    instruction_pointer_tags[result] = scoped->second;
+    return result;
+  }
   const auto known = pointer_tags.find(p);
   if(known != pointer_tags.end())
     pointer_tags[result] = known->second;
@@ -688,6 +759,8 @@ btor2_nid_t heap_modelt::allocate(
   const exprt *alloc_size_expr)
 {
   const auto identity = update(fresh).local;
+  if(!instruction_allocation_tags.empty())
+    instruction_identity_tags[identity] = instruction_allocation_tags;
   json_objectt site;
   site["pc"] = json_numbert(std::to_string(current_pc));
   site["size_node"] = json_numbert(std::to_string(bytes));
@@ -712,7 +785,10 @@ btor2_nid_t heap_modelt::allocate(
     write_meta(fieldt::zeroed, identity, zero);
   update(fresh).local = b.ite(
     tag_sort, path_guard, b.add(tag_sort, identity, b.one(tag_sort)), identity);
-  return b.concat(pointer_sort, identity, b.zero(offset_sort));
+  const auto pointer = b.concat(pointer_sort, identity, b.zero(offset_sort));
+  if(!instruction_allocation_tags.empty())
+    instruction_pointer_tags[pointer] = instruction_allocation_tags;
+  return pointer;
 }
 void heap_modelt::deallocate(btor2_nid_t p)
 {
@@ -757,6 +833,18 @@ btor2_nid_t heap_modelt::known_identity(unsigned tag)
 json_objectt heap_modelt::metadata() const
 {
   json_objectt result;
+  json_objectt dispatch;
+  dispatch["pointer_tag_pruning"] =
+    jsont::json_boolean(array_encoding.pointer_tag_pruning);
+  dispatch["source_symbol_hint_bindings"] =
+    json_numbert(std::to_string(instruction_tag_bindings));
+  dispatch["instruction_hint_scopes"] =
+    json_numbert(std::to_string(instruction_tag_scopes));
+  dispatch["scoped_dispatch_arms_filtered"] =
+    json_numbert(std::to_string(instruction_dispatch_pruned));
+  dispatch["immutable_dispatch_arms_filtered"] =
+    json_numbert(std::to_string(immutable_dispatch_pruned));
+  result["object_dispatch_pruning"] = std::move(dispatch);
   result["representation"] = json_stringt(
     array_encoding.object_memory ? "object-local-memory-v1"
                                  : "object-byte-memory-v1");
@@ -872,6 +960,10 @@ json_objectt heap_modelt::metadata() const
     {
       symbolic["compact_enabled"] = jsont::json_boolean(true);
       symbolic["word64_certified"] = jsont::json_boolean(symbolic_cells.word64);
+      symbolic["word32_certified"] =
+        jsont::json_boolean(symbolic_cells.cell_bytes == 4);
+      symbolic["certified_cell_bytes"] =
+        json_numbert(std::to_string(symbolic_cells.cell_bytes));
       symbolic["cell_certificate_accesses"] =
         json_numbert(std::to_string(symbolic_cells.accesses));
       symbolic["cell_certificate_reason"] = json_stringt(symbolic_cells.reason);

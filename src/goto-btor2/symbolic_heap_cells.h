@@ -12,12 +12,16 @@ class namespacet;
 
 struct symbolic_heap_cell_certificatet
 {
+  /// Zero means byte fallback. Otherwise every indirect access uses a
+  /// uniformly sized, aligned four- or eight-byte scalar cell.
+  unsigned cell_bytes = 0;
+  /// Compatibility field for existing 64-bit certificate consumers.
   bool word64 = false;
   std::size_t accesses = 0;
   std::string reason;
 };
 
-/// Sufficient, conservative certificate for aligned 64-bit heap cells.
+/// Sufficient, conservative certificate for uniform aligned 32/64-bit cells.
 /// The final CFG is analyzed without modifying its operations or properties.
 /// Failure selects byte storage; it never rejects conversion or restricts C.
 symbolic_heap_cell_certificatet

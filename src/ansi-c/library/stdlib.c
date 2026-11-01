@@ -150,6 +150,13 @@ __CPROVER_HIDE:;
   if(__builtin_mul_overflow(nmemb, size, &alloc_size))
     return (void *)0;
 
+  // C permits a null result for a zero-size calloc even when ordinary
+  // allocations are assumed to succeed. In particular, GNU empty structs
+  // have size zero. Keep both permitted outcomes independently of the
+  // resource-failure policy for nonzero allocations.
+  if(alloc_size == 0 && __VERIFIER_nondet___CPROVER_bool())
+    return (void *)0;
+
   if(__CPROVER_malloc_failure_mode == __CPROVER_malloc_failure_mode_return_null)
   {
     __CPROVER_bool should_malloc_fail = __VERIFIER_nondet___CPROVER_bool();

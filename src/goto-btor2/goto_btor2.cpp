@@ -14,6 +14,9 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 #include "btor2_type_utils.h"
 #include "array_uniform_pruning.h"
 #include "array_relation_pruning.h"
+#include "polynomial_invariants.h"
+#include "range_cast_lifting.h"
+#include "array_value_pruning.h"
 
 #include <goto-programs/goto_functions.h>
 #include <util/arith_tools.h>
@@ -193,11 +196,60 @@ bool goto_to_btor2_convertert::convert(
       after_summary.forced_static_symbols.begin(),
       after_summary.forced_static_symbols.end());
   };
+  std::size_t pointwise_array_reads_pruned = 0;
+  if(optimizations.array_loop_summary && optimizations.array_pointwise)
+  {
+    pointwise_array_reads_pruned = prune_pointwise_array_reads(program, ns);
+    btor2_record_source_transform(
+      program, property_options.source_provenance, "pointwise-array-value-pruning");
+    log.status() << "Pointwise array value analysis: "
+                 << pointwise_array_reads_pruned << " in-bounds reads replaced"
+                 << messaget::eom;
+  }
   if(
     optimizations.state_projection &&
-    (array_summary_report.summarized || uniform_array_reads_pruned ||
+    (pointwise_array_reads_pruned || array_summary_report.summarized || uniform_array_reads_pruned ||
      equal_array_comparisons_pruned))
     cleanup_after_summary();
+  if(optimizations.range_cast_lifting)
+  {
+    const auto report = lift_range_proven_widening_casts(program, ns);
+    log.status() << "Range-certified cast lifting: " << report.lifted
+                 << "/" << report.candidates << " widening casts lifted"
+                 << messaget::eom;
+    if(!report.skipped_reason.empty())
+      log.status() << "Range-certified cast lifting retained original code: "
+                   << report.skipped_reason << messaget::eom;
+    for(const auto &diagnostic : report.diagnostics)
+      log.status() << "Range-certified cast certificate: " << diagnostic
+                   << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance,
+      "range-certified-widening-cast-lifting");
+    if(optimizations.state_projection && report.lifted)
+      cleanup_after_summary();
+  }
+  if(optimizations.polynomial_invariants)
+  {
+    const auto report = prune_polynomial_invariants(program, ns);
+    log.status() << "Polynomial invariant analysis: " << report.proved
+                 << "/" << report.candidates << " independently proved; "
+                 << report.equalities_replaced << " equalities and "
+                 << report.scalar_reads_replaced << " scalar reads replaced"
+                 << messaget::eom;
+    if(!report.skipped_reason.empty())
+      log.status() << "Polynomial invariant analysis retained original code: "
+                   << report.skipped_reason << messaget::eom;
+    for(const auto &diagnostic : report.diagnostics)
+      log.status() << "Polynomial invariant certificate: " << diagnostic
+                   << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance,
+      "exact-polynomial-invariant-pruning");
+    if(optimizations.state_projection &&
+       (report.equalities_replaced || report.scalar_reads_replaced))
+      cleanup_after_summary();
+  }
   if(optimizations.scalar_loop_summary)
   {
     // Array pruning can leave empty counted loops. Cleaning first exposes
@@ -787,6 +839,16 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
     jsont::json_boolean(optimizations.array_blocks);
   configuration["array_loop_summary"] =
     jsont::json_boolean(optimizations.array_loop_summary);
+  configuration["array_pointwise"] =
+    jsont::json_boolean(optimizations.array_pointwise);
+  configuration["native_index_reduction"] =
+    jsont::json_boolean(array_encoding.native_index_reduction);
+  configuration["polynomial_invariants"] =
+    jsont::json_boolean(optimizations.polynomial_invariants);
+  configuration["range_cast_lifting"] =
+    jsont::json_boolean(optimizations.range_cast_lifting);
+  configuration["pointer_tag_pruning"] =
+    jsont::json_boolean(array_encoding.pointer_tag_pruning);
   configuration["scalar_loop_summary"] =
     jsont::json_boolean(optimizations.scalar_loop_summary);
   configuration["symbolic_heap"] =

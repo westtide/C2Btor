@@ -17,6 +17,72 @@
 #include <map>
 #include <vector>
 
+// Observations that can affect source assertions, reachability, or memory
+// effects. This is a proof input for lifetime reuse, not a program rewrite.
+// If an observed value is loaded through memory, every memory-backed symbol
+// remains relevant because an unresolved alias may supply that value.
+inline std::set<const goto_programt::instructiont *>
+automatic_lifetime_observations(
+  const goto_programt &program,
+  const namespacet &ns,
+  const std::set<irep_idt> &memory_objects)
+{
+  std::set<const goto_programt::instructiont *> observed;
+  std::set<irep_idt> needed;
+  const auto observe_expression = [&](const exprt &expr) {
+    find_symbols_sett ids;
+    find_type_and_expr_symbols(expr, ids);
+    needed.insert(ids.begin(), ids.end());
+    if(has_subexpr(expr, [](const exprt &part) {
+         return part.id() == ID_dereference || part.id() == ID_member ||
+                part.id() == ID_index ||
+                part.id() == ID_byte_extract_little_endian ||
+                part.id() == ID_byte_extract_big_endian ||
+                part.id() == ID_pointer_object;
+       }))
+      needed.insert(memory_objects.begin(), memory_objects.end());
+  };
+  const auto observe_instruction = [&](const goto_programt::instructiont &ins) {
+    observed.insert(&ins);
+    observe_expression(ins.code());
+    if(ins.has_condition())
+      observe_expression(ins.condition());
+  };
+  for(const auto &ins : program.instructions)
+  {
+    const bool effect = has_subexpr(ins.code(), [](const exprt &part) {
+      return part.type().get_bool(ID_C_volatile) ||
+             (part.id() == ID_side_effect &&
+              part.get(ID_statement) != ID_nondet);
+    });
+    if(ins.has_condition() || ins.is_function_call() || ins.is_other() || effect ||
+       ins.source_location().get_bool("c2btor_witness_value_root"))
+      observe_instruction(ins);
+    if(ins.is_assign() && ins.assign_lhs().id() != ID_symbol)
+    {
+      observe_instruction(ins);
+      needed.insert(memory_objects.begin(), memory_objects.end());
+    }
+  }
+  std::size_t previous;
+  do
+  {
+    previous = needed.size();
+    for(const auto &ins : program.instructions)
+      if(ins.is_assign() && ins.assign_lhs().id() == ID_symbol &&
+         needed.count(to_symbol_expr(ins.assign_lhs()).get_identifier()))
+        observe_instruction(ins);
+    const auto symbols = needed;
+    for(const auto &id : symbols)
+    {
+      const symbolt *symbol = nullptr;
+      if(!ns.lookup(id, symbol) && symbol && symbol->value.is_not_nil())
+        observe_expression(symbol->value);
+    }
+  } while(needed.size() != previous);
+  return observed;
+}
+
 /// A deliberately small, sufficient certificate for reusing physical storage.
 /// Pointer values must remain in non-addressed automatic scalar aliases, and
 /// all aliases must die before the owning object. CFG joins use may-liveness;
@@ -27,7 +93,8 @@ inline bool automatic_object_reuse_is_safe(
   const namespacet &ns,
   const irep_idt &owner,
   const std::set<irep_idt> &memory_objects,
-  bool internal_byte_snapshot = false)
+  bool internal_byte_snapshot = false,
+  const std::set<const goto_programt::instructiont *> *observations = nullptr)
 {
   if(program.instructions.empty())
     return false;
@@ -162,6 +229,8 @@ inline bool automatic_object_reuse_is_safe(
   // A separate must-provenance analysis admits non-addressed pointer states
   // containing NULL, fresh dynamic identities, or known other objects. In particular, library
   // allocation bookkeeping need not prevent unrelated local storage reuse.
+  // Memory-backed scalar pointers are tracked too: inlining copies actual
+  // arguments through these slots. Indirect writes invalidate their facts.
   // Unknown parameters, loads and partially initialized aliases never qualify.
   std::map<irep_idt, std::size_t> pointer_indices;
   for(const auto &instruction : program.instructions)
@@ -175,7 +244,7 @@ inline bool automatic_object_reuse_is_safe(
       const symbolt *symbol = nullptr;
       if(
         !ns.lookup(id, symbol) && symbol && symbol->type.id() == ID_pointer &&
-        !memory_objects.count(id) && !pointer_indices.count(id))
+        !pointer_indices.count(id))
         pointer_indices.emplace(id, pointer_indices.size());
     }
   }
@@ -263,6 +332,20 @@ inline bool automatic_object_reuse_is_safe(
     pointer_pending.pop_back();
     auto outgoing = pointer_incoming[node];
     const auto &instruction = *cfg[node].PC;
+    const bool indirect_write =
+      instruction.is_assign() && instruction.assign_lhs().id() != ID_symbol;
+    const bool unknown_effect =
+      instruction.is_function_call() ||
+      (instruction.is_other() &&
+       instruction.code().get_statement() != "c2btor_deallocate" &&
+       (instruction.code().get_statement() != ID_expression ||
+        has_subexpr(instruction.code(), [](const exprt &e) {
+          return e.id() == ID_side_effect;
+        })));
+    if(indirect_write || unknown_effect)
+      for(const auto &pointer : pointer_indices)
+        if(memory_objects.count(pointer.first))
+          outgoing[pointer.second] = 3;
     if(instruction.is_decl() || instruction.is_dead())
     {
       const auto id = instruction.is_decl()
@@ -343,6 +426,17 @@ inline bool automatic_object_reuse_is_safe(
   {
     const auto &instruction = *pc;
     const auto node = cfg.get_node_index(pc);
+    // Pure copies whose values cannot affect any observation do not expose
+    // this object's identity. Retain all actual instructions in the model;
+    // skip only this conservative proof obligation. Explicit identity
+    // transport, side effects, and volatile accesses still use strict checks.
+    if(observations && !observations->count(&instruction) &&
+       instruction.is_assign() && instruction.assign_lhs().id() == ID_symbol &&
+       !transports(transports, instruction.assign_rhs()) &&
+       !has_subexpr(instruction.assign_rhs(), [](const exprt &e) {
+         return e.id() == ID_side_effect || e.type().get_bool(ID_C_volatile);
+       }))
+      continue;
     // Unknown addresses matter while this lifetime can be observed. Facts
     // computed outside it may flow in, so every pointer read during a live
     // lifetime must still have owner-disjoint provenance or be a tracked alias.

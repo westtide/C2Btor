@@ -149,7 +149,9 @@ memory_accesst::memory_accesst(
   bool enable_logical_arrays)
   : heap(b, ns, budget, array_encoding),
     logical_arrays(b, e, ns, array_encoding, enable_logical_arrays),
-    b(b), expressions(e), ns(ns), log(log)
+    b(b), expressions(e), ns(ns), log(log),
+    pointer_tag_pruning(array_encoding.pointer_tag_pruning &&
+                        array_encoding.object_memory)
 {
 }
 void memory_accesst::error(const std::string &message)
@@ -344,6 +346,8 @@ void memory_accesst::collect(const goto_programt &program)
       object->second.recurrent |= !declared.insert(object->first).second ||
         sizes[components[node]] > 1 || cfg[node].out.count(node) != 0;
     }
+    const auto observations =
+      automatic_lifetime_observations(program, ns, memory_objects);
     for(auto &entry : heap.objects)
       if(entry.second.recurrent)
       {
@@ -355,7 +359,8 @@ void memory_accesst::collect(const goto_programt &program)
         entry.second.reuse_certified =
           ((size && *size >= 0) || heap.supports_runtime_object_reset()) &&
           automatic_object_reuse_is_safe(
-            program, ns, entry.first, memory_objects, internal_snapshot);
+            program, ns, entry.first, memory_objects, internal_snapshot,
+            &observations);
       }
   }
   heap.plan_capacity(program);
@@ -363,6 +368,27 @@ void memory_accesst::collect(const goto_programt &program)
     error(heap.failure_reason);
   else if(heap.uses_wide_pointer_offsets())
     validate_wide_pointer_representation(program);
+  if(pointer_tag_pruning && heap.has_dynamic_allocations && !failed)
+  {
+    // Automatic recurrent identities require a separate event-count proof.
+    // Declining this optimization leaves the converter's existing behavior.
+    const bool recurrent = std::any_of(
+      heap.objects.begin(), heap.objects.end(),
+      [](const auto &entry) { return entry.second.recurrent; });
+    if(recurrent)
+      pointer_tag_facts.reason = "automatic recurrent lifetime";
+    else
+    {
+      std::map<irep_idt, unsigned> tags;
+      for(const auto &entry : heap.objects)
+        tags.emplace(entry.first, entry.second.tag);
+      pointer_tag_facts = infer_memory_pointer_tags(
+        program, ns, static_cast<unsigned>(heap.static_identity_count()) + 3,
+        tags);
+    }
+  }
+  else if(pointer_tag_pruning && !heap.has_dynamic_allocations)
+    pointer_tag_facts.reason = "no dynamic allocations";
 }
 
 bool memory_accesst::check_wide_pointer_expression(const exprt &e)
@@ -540,6 +566,27 @@ void memory_accesst::begin(unsigned pc, btor2_nid_t guard)
   logical_arrays.begin(pc, guard);
   check_logical_arrays();
 }
+void memory_accesst::begin_instruction(const goto_programt::instructiont &instruction)
+{
+  heap.clear_instruction_tag_hints();
+  if(!pointer_tag_facts.enabled)
+    return;
+  const auto found = pointer_tag_facts.before.find(&instruction);
+  if(found != pointer_tag_facts.before.end())
+    for(const auto &entry : found->second)
+    {
+      // lookup_symbol returns the current LBE binding without evaluating an
+      // address, memory operand or side effect, or adding a phantom event.
+      if(owns_symbol(entry.first))
+        continue;
+      const auto node = expressions.lookup_symbol(entry.first);
+      if(node)
+        heap.hint_instruction_pointer(*node, entry.second);
+    }
+  const auto allocation = pointer_tag_facts.allocations.find(&instruction);
+  if(allocation != pointer_tag_facts.allocations.end())
+    heap.hint_instruction_allocation(allocation->second);
+}
 void memory_accesst::end()
 {
   heap.end();
@@ -555,6 +602,17 @@ void memory_accesst::finish()
 json_objectt memory_accesst::metadata() const
 {
   auto result = heap.metadata();
+  json_objectt pointer_tags;
+  pointer_tags["requested"] = jsont::json_boolean(pointer_tag_pruning);
+  pointer_tags["enabled"] = jsont::json_boolean(pointer_tag_facts.enabled);
+  pointer_tags["tracking_limit_reached"] =
+    jsont::json_boolean(pointer_tag_facts.tracking_limit_reached);
+  pointer_tags["instruction_count"] =
+    json_numbert(std::to_string(pointer_tag_facts.before.size()));
+  pointer_tags["allocation_count"] =
+    json_numbert(std::to_string(pointer_tag_facts.allocations.size()));
+  pointer_tags["reason"] = json_stringt(pointer_tag_facts.reason);
+  result["pointer_tag_analysis"] = std::move(pointer_tags);
   auto logical = logical_arrays.metadata();
   if(!logical.empty())
     result["logical_arrays"] = std::move(logical);
@@ -903,7 +961,8 @@ bool memory_accesst::assign_at(
   const typet &raw_type,
   const exprt &rhs,
   bool zero_initialized,
-  std::optional<initial_lvaluet> initial_location)
+  std::optional<initial_lvaluet> initial_location,
+  btor2_nid_t *assigned_value)
 {
   if(!p)
     return false;
@@ -962,6 +1021,25 @@ bool memory_accesst::assign_at(
     (type.id() == ID_signedbv || type.id() == ID_unsignedbv ||
      type.id() == ID_c_bool) && rhs.is_zero())
     return true;
+  if(zero_initialized && type.id() == ID_union && rhs.id() == ID_union)
+  {
+    // activate() zeroed the entire static union, including its tail padding.
+    // Every selected member begins at offset zero; initialize that member
+    // recursively so nested records/unions retain their ABI byte layout.
+    const auto &value = to_union_expr(rhs);
+    const auto &components = to_union_type(type).components();
+    const auto member = std::find_if(
+      components.begin(), components.end(), [&](const auto &component) {
+        return component.get_name() == value.get_component_name();
+      });
+    if(member == components.end())
+    {
+      error("unknown static union initializer member");
+      return false;
+    }
+    return assign_at(
+      p, member->type(), value.op(), true, initial_location);
+  }
   if(type.id() == ID_struct)
   {
     const auto &structure = to_struct_type(type);
@@ -1056,20 +1134,27 @@ bool memory_accesst::assign_at(
     expressions.convert(typecast_exprt::conditional_cast(rhs, raw_type));
   if(!value)
     return false;
+  if(assigned_value)
+    *assigned_value = value;
   if(!initial_location || !heap.try_initialize_store(
        initial_location->tag, initial_location->offset, value, *width))
     heap.store(p, value, *width);
   return true;
 }
-bool memory_accesst::assign(const exprt &lhs, const exprt &rhs)
+bool memory_accesst::assign(
+  const exprt &lhs, const exprt &rhs, btor2_nid_t *assigned_value)
 {
-  const auto logical = logical_arrays.assign(lhs, rhs);
+  if(assigned_value)
+    *assigned_value = 0;
+  const auto logical = assigned_value
+    ? logical_arrays.assign(lhs, rhs, *assigned_value)
+    : logical_arrays.assign(lhs, rhs);
   check_logical_arrays();
   if(logical || logical_arrays.failed)
     return true;
   if(!owns_lvalue(lhs))
     return false;
-  if(!assign_at(address(lhs), lhs.type(), rhs))
+  if(!assign_at(address(lhs), lhs.type(), rhs, false, {}, assigned_value))
     error("assignment could not be lowered");
   return true;
 }

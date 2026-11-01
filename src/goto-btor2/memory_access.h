@@ -10,6 +10,7 @@
 
 #include "heap_model.h"
 #include "logical_arrays.h"
+#include "memory_pointer_tags.h"
 
 #include <optional>
 #include <set>
@@ -46,13 +47,17 @@ public:
   void create_states();
   void initialize_static();
   void begin(unsigned pc, btor2_nid_t guard);
+  void begin_instruction(const goto_programt::instructiont &);
   void end();
   void finish();
   json_objectt metadata() const;
   bool owns_symbol(const irep_idt &) const;
   bool owns_lvalue(const exprt &) const;
   std::optional<btor2_nid_t> convert(const exprt &);
-  bool assign(const exprt &lhs, const exprt &rhs);
+  // Optionally observe the exact scalar RHS used by this store.
+  bool assign(
+    const exprt &lhs, const exprt &rhs,
+    btor2_nid_t *assigned_value = nullptr);
   void declaration(const symbol_exprt &, bool dead);
   btor2_nid_t address(const exprt &);
   btor2_nid_t allocation(const side_effect_exprt &);
@@ -67,6 +72,8 @@ private:
   std::map<exprt, irep_idt> strings;
   bool promote_unaddressed_objects = false;
   bool logical_failure_reported = false;
+  bool pointer_tag_pruning;
+  memory_pointer_tagst pointer_tag_facts;
   void check_logical_arrays();
   void validate_wide_pointer_representation(const goto_programt &);
   bool check_wide_pointer_expression(const exprt &);
@@ -84,6 +91,7 @@ private:
     const typet &,
     const exprt &,
     bool zero_initialized = false,
-    std::optional<initial_lvaluet> initial_location = {});
+    std::optional<initial_lvaluet> initial_location = {},
+    btor2_nid_t *assigned_value = nullptr);
 };
 #endif

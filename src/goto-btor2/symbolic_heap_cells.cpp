@@ -77,6 +77,7 @@ class cell_certifiert
   bool arbitrary_pointers;
   std::set<irep_idt> addressed_pointers;
   symbolic_heap_cell_certificatet result;
+  unsigned candidate_cell_bytes = 0;
 
   residuest integer_residues(const exprt &raw) const
   {
@@ -298,6 +299,8 @@ class cell_certifiert
 
   bool fail(const std::string &reason)
   {
+    result.cell_bytes = 0;
+    result.word64 = false;
     result.reason = reason;
     return false;
   }
@@ -309,11 +312,22 @@ class cell_certifiert
     if(
       (type.id() != ID_signedbv && type.id() != ID_unsignedbv &&
        type.id() != ID_floatbv && type.id() != ID_fixedbv) ||
-      to_bitvector_type(type).get_width() != 64 || !bytes || *bytes != 8)
-      return fail("memory access is not a scalar 64-bit, eight-byte value");
+      !bytes ||
+      !((to_bitvector_type(type).get_width() == 64 && *bytes == 8) ||
+        (to_bitvector_type(type).get_width() == 32 && *bytes == 4)))
+      return fail("memory access is not a scalar 32- or 64-bit cell");
+    const auto cell_bytes = numeric_cast_v<unsigned>(*bytes);
+    if(candidate_cell_bytes && candidate_cell_bytes != cell_bytes)
+      return fail("mixed scalar access widths require byte storage");
+    candidate_cell_bytes = cell_bytes;
     ++result.accesses;
-    return residues == aligned ||
-           fail("memory byte offset is not proven divisible by eight");
+    // Keep the modulo-eight domain for both cell sizes. Four-byte alignment
+    // admits either residue 0 or 4; this also proves p + 4*i for unknown i.
+    const residuest allowed = cell_bytes == 8 ? aligned : aligned | (1u << 4);
+    return (residues != 0 && (residues & ~allowed) == 0) ||
+           fail(
+             "memory byte offset is not proven divisible by " +
+             std::to_string(cell_bytes));
   }
 
   bool inspect_address(const exprt &object, const statet &state)
@@ -522,9 +536,11 @@ public:
         before[i].reachable &&
         !inspect_instruction(*instructions[i], before[i]))
         return result;
-    result.word64 = result.accesses != 0;
-    result.reason = result.word64
-                      ? "all indirect accesses are aligned 64-bit values"
+    result.cell_bytes = result.accesses ? candidate_cell_bytes : 0;
+    result.word64 = result.cell_bytes == 8;
+    result.reason = result.cell_bytes
+                      ? "all indirect accesses are aligned " +
+                          std::to_string(result.cell_bytes * 8) + "-bit values"
                       : "no memory accesses";
     return result;
   }

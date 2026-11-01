@@ -99,8 +99,10 @@ private:
     bool boolean = false;
     bool unused = false;
     bool native = true;
+    bool singleton_scalarized = false;
     std::size_t element_width = 0;
     std::size_t source_width = 0;
+    std::size_t source_index_width = 0;
     std::size_t index_width = 0;
     std::size_t packed_width = 0;
     std::optional<mp_integer> upper_elements;
