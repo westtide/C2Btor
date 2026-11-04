@@ -60,27 +60,27 @@ class optionst;
   "(goto-btor2-initialization):" \
   "(goto-btor2-scalar-slice):" \
   "(goto-btor2-optimize-state)(goto-btor2-no-optimize-state)" \
-  "(goto-btor2-logical-arrays)" \
+  "(goto-btor2-logical-arrays)(goto-btor2-no-logical-arrays)" \
   "(goto-btor2-no-native-index-reduction)" \
   "(goto-btor2-no-pointer-tag-pruning)" \
   "(goto-btor2-scalar-blocks)" \
   "(goto-btor2-no-scalar-blocks)" \
-  "(goto-btor2-array-blocks)" \
-  "(goto-btor2-array-loop-summary)" \
+  "(goto-btor2-array-blocks)(goto-btor2-no-array-blocks)" \
+  "(goto-btor2-array-loop-summary)(goto-btor2-no-array-loop-summary)" \
   "(goto-btor2-no-array-pointwise)" \
-  "(goto-btor2-polynomial-invariants)" \
-  "(goto-btor2-range-cast-lifting)" \
-  "(goto-btor2-scalar-loop-summary)" \
+  "(goto-btor2-polynomial-invariants)(goto-btor2-no-polynomial-invariants)" \
+  "(goto-btor2-range-cast-lifting)(goto-btor2-no-range-cast-lifting)" \
+  "(goto-btor2-scalar-loop-summary)(goto-btor2-no-scalar-loop-summary)" \
   "(goto-btor2-no-array-optimizations)" \
-  "(goto-btor2-symbolic-heap)" \
-  "(goto-btor2-symbolic-heap-arrays)" \
-  "(goto-btor2-symbolic-heap-wide-offsets)" \
+  "(goto-btor2-symbolic-heap)(goto-btor2-no-symbolic-heap)" \
+  "(goto-btor2-symbolic-heap-arrays)(goto-btor2-no-symbolic-heap-arrays)" \
+  "(goto-btor2-symbolic-heap-wide-offsets)(goto-btor2-no-symbolic-heap-wide-offsets)" \
   "(goto-btor2-symbolic-heap-bv-array-fallback)" \
-  "(goto-btor2-symbolic-heap-compact)" \
+  "(goto-btor2-symbolic-heap-compact)(goto-btor2-no-symbolic-heap-compact)" \
   "(array):(array-mixed-threshold-bits):" \
   "(memory):(memory-object-max-bytes):" \
   OPT_SHOW_PROPERTIES \
-  "(show-symbol-table)(show-parse-tree)" \
+  "(show-symbol-table)(show-parse-tree)(show-goto-functions)" \
   "(drop-unused-functions)" \
   "(property):(stop-on-fail)(trace)" \
   "(verbosity):(no-library)" \

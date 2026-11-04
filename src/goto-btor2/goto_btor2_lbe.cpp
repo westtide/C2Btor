@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-4-Clause
 // SPDX-FileCopyrightText: 2026 C2BTOR contributors
 
+#include "btor2_type_utils.h"
 #include "goto_btor2_converter.h"
 
 #include <set>
@@ -10,17 +11,15 @@ bool goto_to_btor2_convertert::lbe_expression(const exprt &expr) const
   const auto &type = expr.type();
   if(
     type.get_bool(ID_C_volatile) ||
-    (optimizations.scalar_blocks && type.get_bool(ID_C_atomic)) ||
-    (type.id() != ID_bool && type.id() != ID_c_bool &&
-     type.id() != ID_signedbv && type.id() != ID_unsignedbv))
+    type.get_bool(ID_C_atomic) ||
+    !is_btor2_block_value_type(type))
     return false;
   if(expr.id() == ID_symbol)
   {
     const auto variable = variables.find(to_symbol_expr(expr).get_identifier());
     return variable != variables.end() &&
            !variable->second.type.get_bool(ID_C_volatile) &&
-           (!optimizations.scalar_blocks ||
-            !variable->second.type.get_bool(ID_C_atomic));
+           !variable->second.type.get_bool(ID_C_atomic);
   }
   if(optimizations.array_blocks && expr.id() == ID_index)
   {
@@ -44,16 +43,58 @@ bool goto_to_btor2_convertert::lbe_expression(const exprt &expr) const
     std::vector<array_dimt> dimensions;
     typet leaf;
     get_array_dimensions(root->type(), ns, dimensions, leaf);
-    return rank == dimensions.size() &&
-           (leaf.id() == ID_signedbv || leaf.id() == ID_unsignedbv ||
-            leaf.id() == ID_bool || leaf.id() == ID_c_bool);
+    return rank == dimensions.size() && is_btor2_block_value_type(leaf);
   }
   static const std::set<irep_idt> pure{
-    ID_constant, ID_typecast, ID_plus,   ID_minus, ID_unary_minus, ID_mult,
-    ID_div,      ID_mod,      ID_bitand, ID_bitor, ID_bitxor,      ID_bitnot,
-    ID_shl,      ID_lshr,     ID_ashr,   ID_equal, ID_notequal,    ID_lt,
-    ID_le,       ID_gt,       ID_ge,     ID_and,   ID_or,          ID_xor,
-    ID_not,      ID_implies,  ID_if};
+    ID_constant,
+    ID_typecast,
+    ID_plus,
+    ID_minus,
+    ID_unary_minus,
+    ID_mult,
+    ID_div,
+    ID_mod,
+    ID_bitand,
+    ID_bitor,
+    ID_bitxor,
+    ID_bitnot,
+    ID_shl,
+    ID_lshr,
+    ID_ashr,
+    ID_equal,
+    ID_notequal,
+    ID_lt,
+    ID_le,
+    ID_gt,
+    ID_ge,
+    ID_and,
+    ID_or,
+    ID_xor,
+    ID_not,
+    ID_implies,
+    ID_if,
+    // These are semantic IEEE operators, including explicit rounding-mode
+    // operands. Eligibility only permits substitution of their inputs; the
+    // expression converter retains NaNs, signed zero and exact rounding.
+    ID_floatbv_plus,
+    ID_floatbv_minus,
+    ID_floatbv_mult,
+    ID_floatbv_div,
+    ID_floatbv_typecast,
+    ID_floatbv_round_to_integral,
+    ID_ieee_float_equal,
+    ID_ieee_float_notequal,
+    ID_isnan,
+    ID_isinf,
+    ID_isfinite,
+    ID_isnormal,
+    ID_sign,
+    ID_abs,
+    ID_unary_plus,
+    "c2btor_sqrt",
+    "c2btor_fma",
+    "c2btor_remainder",
+    "c2btor_fmod"};
   if(!pure.count(expr.id()))
     return false;
   for(const auto &operand : expr.operands())
@@ -81,9 +122,7 @@ bool goto_to_btor2_convertert::lbe_instruction(unsigned loc) const
     std::vector<array_dimt> dimensions;
     typet leaf;
     get_array_dimensions(symbol.type(), ns, dimensions, leaf);
-    if(
-      leaf.id() != ID_signedbv && leaf.id() != ID_unsignedbv &&
-      leaf.id() != ID_bool && leaf.id() != ID_c_bool)
+    if(!is_btor2_block_value_type(leaf))
       return false;
     for(const auto &dimension : dimensions)
       if(!lbe_expression(dimension.size))
@@ -100,13 +139,23 @@ bool goto_to_btor2_convertert::lbe_instruction(unsigned loc) const
     return lbe_expression(instruction.dead_symbol()) ||
            logical_declaration(instruction.dead_symbol());
   if(instruction.is_assign())
+  {
+    const auto &rhs = instruction.assign_rhs();
+    const bool nondet = optimizations.scalar_blocks &&
+      instruction.assign_lhs().id() == ID_symbol &&
+      rhs.id() == ID_side_effect && rhs.get(ID_statement) == ID_nondet &&
+      rhs.operands().empty() &&
+      rhs.type() == instruction.assign_lhs().type();
     return (instruction.assign_lhs().id() == ID_symbol ||
             (optimizations.array_blocks &&
              instruction.assign_lhs().id() == ID_index &&
              memory.logical_arrays.owns_lvalue(instruction.assign_lhs()))) &&
            lbe_expression(instruction.assign_lhs()) &&
-           lbe_expression(instruction.assign_rhs());
-  if(optimizations.scalar_blocks && instruction.is_assert())
+           (nondet || lbe_expression(rhs));
+  }
+  if(
+    optimizations.scalar_blocks &&
+    (instruction.is_assert() || instruction.is_assume()))
     return lbe_expression(instruction.condition());
   if(instruction.is_goto())
   {
@@ -151,7 +200,8 @@ void goto_to_btor2_convertert::plan_blocks()
     if(
       (large_block_encoding || optimizations.scalar_blocks) &&
       lbe_instruction(entry) && !terminal(entry))
-      for(unsigned loc = entry + 1; loc < locations.size() && block.size() < 64;
+      for(unsigned loc = entry + 1;
+          loc < locations.size() && block.size() < max_block_instructions;
           ++loc)
       {
         if(!lbe_instruction(loc))
@@ -173,7 +223,8 @@ void goto_to_btor2_convertert::plan_blocks()
   }
   if(large_block_encoding || optimizations.scalar_blocks)
     log.status() << "Scalar LBE: " << locations.size() << " instructions -> "
-                 << blocks.size() << " blocks (maximum 64 instructions)"
+                 << blocks.size() << " blocks (maximum "
+                 << max_block_instructions << " instructions)"
                  << messaget::eom;
 }
 
@@ -343,6 +394,21 @@ void goto_to_btor2_convertert::process_block(const std::vector<unsigned> &block)
           instruction.condition(),
           btor2_make_bad_property_name(loc, instruction.source_location()),
           condition});
+    }
+    if(instruction.is_assume())
+    {
+      const auto condition = expr_converter.convert(instruction.condition());
+      if(!condition)
+      {
+        conversion_error(
+          "Cannot convert scalar LBE assumption at " + std::to_string(loc));
+        break;
+      }
+      // Freeze both the execution guard (info.pc_guard, above) and condition
+      // at this source position. A different path may already have left the
+      // block, and later assignments must not change this assumption.
+      assumptions.push_back({loc, condition});
+      reach = builder.land(sort, reach, condition);
     }
     auto edge = [&](unsigned target, btor2_nid_t guard)
     {

@@ -109,7 +109,12 @@ void goto_inlinet::parameter_assignments(
       code_assignt assignment(symbol_exprt(identifier, parameter_type), actual);
       assignment.add_source_location()=source_location;
 
-      dest.add(goto_programt::make_assignment(assignment, source_location));
+      auto binding =
+        dest.add(goto_programt::make_assignment(assignment, source_location));
+      // Keep the origin of a formal's value if scalar liveness later removes
+      // its redundant declaration. This is a binding, not an external input;
+      // the actual expression still carries any genuine pointer nondeterminism.
+      binding->source_location_nonconst().set("c2btor_parameter_binding", true);
     }
 
     if(it1!=arguments.end())

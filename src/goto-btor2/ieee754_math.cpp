@@ -84,7 +84,9 @@ btor2_nid_t ieee754_aritht::fma(
   const auto exponent = add_w(
     sub_w(add_w(na.exponent, nb.exponent, EW), konst(EW, bias), EW),
     uext_w(top, 1, EW), EW);
-  const std::size_t W = width == 32 ? 64 : 128;
+  std::size_t W = 1;
+  while(W < 2 * P + 4)
+    W *= 2;
   // Retain the full 2P-bit product. Near cancellation, exponent alignment
   // loses no product bits; widely separated values retain guard/sticky bits.
   auto result = sum_significands(product_sign, exponent,

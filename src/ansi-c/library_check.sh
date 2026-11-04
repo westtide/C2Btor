@@ -67,6 +67,7 @@ perl -p -i -e 's/^__CPROVER_deallocate\n//' __functions # free-01
 perl -p -i -e 's/^__builtin_alloca\n//' __functions # alloca-01
 perl -p -i -e 's/^fclose_cleanup\n//' __functions # fopen
 perl -p -i -e 's/^fopen64\n//' __functions # fopen
+perl -p -i -e 's/^__signbitl\n//' __functions # SV-COMP floats signbit regressions
 perl -p -i -e 's/^freopen64\n//' __functions # freopen
 perl -p -i -e 's/^mmap64\n//' __functions # mmap
 perl -p -i -e 's/^munmap\n//' __functions # mmap-01

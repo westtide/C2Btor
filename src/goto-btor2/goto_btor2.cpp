@@ -10,6 +10,7 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 \*******************************************************************/
 
 #include "goto_btor2.h"
+#include "floating_constants.h"
 #include "goto_btor2_converter.h"
 #include "btor2_type_utils.h"
 #include "array_uniform_pruning.h"
@@ -137,6 +138,13 @@ bool goto_to_btor2_convertert::convert(
   //-------------------------------------------------------------------------
   if(optimizations.state_projection)
   {
+    const auto floating = propagate_floating_constants(program, ns);
+    log.status() << "Exact floating constant propagation: " << floating.replacements
+                 << " replacements, " << floating.guards << " constant guards, "
+                 << floating.unreachable << " unreachable instructions"
+                 << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance, "exact-floating-constant-propagation");
     pre_state_report = optimize_before_state(program, ns);
     btor2_record_source_transform(
       program, property_options.source_provenance, "pre-state-optimization");
@@ -329,6 +337,7 @@ bool goto_to_btor2_convertert::convert(
     classify_block_states();
 
   memory.create_states();
+  log.debug() << "BTOR2 memory states created" << messaget::eom;
   if(memory.failed)
     return true;
   expr_converter.set_memory(&memory);
@@ -339,6 +348,7 @@ bool goto_to_btor2_convertert::convert(
   create_sorts();
   create_states();
   memory.initialize_static();
+  log.debug() << "BTOR2 static initialization encoded" << messaget::eom;
 
   //-------------------------------------------------------------------------
   // 阶段 3: 创建程序计数器状态
@@ -349,6 +359,8 @@ bool goto_to_btor2_convertert::convert(
   // 阶段 4: 处理指令，收集状态更新
   //-------------------------------------------------------------------------
   process_instructions();
+  log.debug() << "BTOR2 instructions encoded: " << builder.get_node_count()
+              << " nodes" << messaget::eom;
   if(source_map != nullptr ||
      (large_block_encoding && !optimizations.state_projection))
     emit_lbe_observations();
@@ -365,6 +377,7 @@ bool goto_to_btor2_convertert::convert(
   // 阶段 6: 生成属性（bad 和 constraint）
   //-------------------------------------------------------------------------
   generate_properties();
+  log.debug() << "BTOR2 transitions and properties encoded" << messaget::eom;
   if(source_map != nullptr)
     for(auto loc : location_order)
     {
@@ -590,6 +603,10 @@ btor2_nid_t goto_to_btor2_convertert::make_pc_const(unsigned loc)
 
 btor2_nid_t goto_to_btor2_convertert::make_pc_equals(unsigned loc)
 {
+  const auto found = locations.find(loc);
+  if(optimizations.state_projection && found != locations.end() &&
+     found->second.instruction->source_location().get_bool("c2btor_constant_unreachable"))
+    return builder.zero(builder.get_bool_sort());
   btor2_nid_t loc_const = make_pc_const(loc);
   return builder.eq(builder.get_bool_sort(), pc_state_nid, loc_const);
 }
@@ -766,7 +783,9 @@ void goto_to_btor2_convertert::generate_properties()
 
     for(const auto &[loc, cond_nid] : assumptions)
     {
-      btor2_nid_t at_loc = make_pc_equals(loc);
+      const auto execution_guard = locations.at(loc).pc_guard;
+      btor2_nid_t at_loc =
+        execution_guard ? execution_guard : make_pc_equals(loc);
       btor2_nid_t bool_sort = builder.get_bool_sort();
 
       // 约束：如果在此位置，则条件必须为真
@@ -1036,7 +1055,10 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
     blocks_metadata["enabled"] = jsont::json_boolean(true);
     blocks_metadata["local_scalars"] = number(block_liveness.local_symbols.size());
     blocks_metadata["runtime_blocks"] = number(blocks.size());
-    blocks_metadata["assume_boundary"] = jsont::json_boolean(true);
+    blocks_metadata["maximum_instructions"] = number(max_block_instructions);
+    blocks_metadata["assume_boundary"] = jsont::json_boolean(false);
+    blocks_metadata["path_sensitive_assumptions"] = jsont::json_boolean(true);
+    blocks_metadata["nondet_assignment_events"] = jsont::json_boolean(true);
     result["scalar_blocks"] = std::move(blocks_metadata);
   }
   if(optimizations.array_blocks)

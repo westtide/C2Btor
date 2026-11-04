@@ -114,6 +114,10 @@ void goto_to_btor2_convertert::process_instructions()
     const auto &block = blocks[location_to_block.at(loc)];
     if(block.front() != loc)
       continue;
+    if(loc % 100 == 0)
+      log.debug() << "BTOR2 instruction " << loc << "/" << location_order.size()
+                  << ": " << builder.get_node_count() << " nodes"
+                  << messaget::eom;
     if(block.size() > 1)
     {
       process_block(block);

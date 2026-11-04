@@ -32,6 +32,7 @@ SRC = btor2_builder.cpp \
       scalar_block_liveness.cpp \
       scalar_projection.cpp \
       pre_state_optimization.cpp \
+      floating_constants.cpp \
       simplify_callback_targets.cpp \
       lower_recursive_calls.cpp \
       lower_float_operations.cpp \

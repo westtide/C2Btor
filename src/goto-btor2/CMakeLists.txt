@@ -58,6 +58,8 @@ add_library(goto-btor2
   scalar_projection.h
   optimization_options.h
   pre_state_optimization.cpp
+  floating_constants.cpp
+  floating_constants.h
   pre_state_optimization.h
   goto_btor2_unroll.cpp
   goto_btor2_unroll.h

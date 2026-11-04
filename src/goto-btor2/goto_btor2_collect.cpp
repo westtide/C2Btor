@@ -210,13 +210,11 @@ void goto_to_btor2_convertert::classify_block_states()
   {
     const auto &var = variables.at(id);
     const symbolt *symbol = nullptr;
-    const auto type_id = var.type.id();
-    if(!forced.count(id) && !ns.lookup(id, symbol) && symbol &&
-       !symbol->is_static_lifetime && !var.has_initializer &&
-       !var.scalarized_fixed_array && !var.type.get_bool(ID_C_volatile) &&
-       !var.type.get_bool(ID_C_atomic) &&
-       (type_id == ID_bool || type_id == ID_c_bool ||
-        type_id == ID_signedbv || type_id == ID_unsignedbv))
+    if(
+      !forced.count(id) && !ns.lookup(id, symbol) && symbol &&
+      !symbol->is_static_lifetime && !var.has_initializer &&
+      !var.scalarized_fixed_array && !var.type.get_bool(ID_C_volatile) &&
+      !var.type.get_bool(ID_C_atomic) && is_btor2_block_value_type(var.type))
       block_candidate_symbols.insert(id);
   }
   std::map<unsigned, std::vector<unsigned>> successors;

@@ -42,6 +42,39 @@ btor2_nid_t btor2_buildert::add_line(const std::string &line)
   return nid;
 }
 
+btor2_nid_t btor2_buildert::intern_expression(const std::string &line)
+{
+  const auto found = expressions.find(line);
+  if(found != expressions.end() && contains_node(found->second))
+    return found->second;
+  const auto nid = add_line(line);
+  expressions[line] = nid;
+  return nid;
+}
+
+btor2_nid_t btor2_buildert::literal_constant(
+  btor2_nid_t sort,
+  const mp_integer &value,
+  const std::string &line)
+{
+  const auto nid = intern_expression(line);
+  const auto width = bitvec_widths.find(sort);
+  if(width != bitvec_widths.end())
+  {
+    const mp_integer modulus = mp_integer(1) << width->second;
+    constants[nid] = ((value % modulus) + modulus) % modulus;
+  }
+  return nid;
+}
+
+std::optional<mp_integer> btor2_buildert::constant_value(btor2_nid_t nid) const
+{
+  const auto found = constants.find(nid);
+  if(found == constants.end() || !contains_node(nid))
+    return {};
+  return found->second;
+}
+
 /// 添加原始行（不带 nid，用于注释）
 /// @param line 完整的行内容
 void btor2_buildert::add_raw_line(const std::string &line)
@@ -57,7 +90,9 @@ void btor2_buildert::add_raw_line(const std::string &line)
 /// 生成：<nid> sort bitvec <width>
 btor2_nid_t btor2_buildert::sort_bitvec(std::size_t width)
 {
-  return add_line("sort bitvec " + std::to_string(width));
+  const auto nid = add_line("sort bitvec " + std::to_string(width));
+  bitvec_widths[nid] = width;
+  return nid;
 }
 
 /// 创建数组类型
@@ -98,7 +133,17 @@ btor2_nid_t btor2_buildert::get_bool_sort()
 /// 生成：<nid> constd <sort_nid> <value>
 btor2_nid_t btor2_buildert::constd(btor2_nid_t sort_nid, const mp_integer &value)
 {
-  return add_line("constd " + std::to_string(sort_nid) + " " + integer2string(value));
+  auto packed = value;
+  const auto width = bitvec_widths.find(sort_nid);
+  if(width != bitvec_widths.end())
+  {
+    const mp_integer modulus = mp_integer(1) << width->second;
+    packed = ((value % modulus) + modulus) % modulus;
+  }
+  return literal_constant(
+    sort_nid,
+    packed,
+    "constd " + std::to_string(sort_nid) + " " + integer2string(packed));
 }
 
 /// 创建二进制常量
@@ -106,7 +151,10 @@ btor2_nid_t btor2_buildert::constd(btor2_nid_t sort_nid, const mp_integer &value
 btor2_nid_t
 btor2_buildert::const_binary(btor2_nid_t sort_nid, const std::string &bits)
 {
-  return add_line("const " + std::to_string(sort_nid) + " " + bits);
+  return literal_constant(
+    sort_nid,
+    string2integer(bits, 2),
+    "const " + std::to_string(sort_nid) + " " + bits);
 }
 
 /// 创建十六进制常量
@@ -114,28 +162,37 @@ btor2_buildert::const_binary(btor2_nid_t sort_nid, const std::string &bits)
 btor2_nid_t
 btor2_buildert::consth(btor2_nid_t sort_nid, const std::string &hex)
 {
-  return add_line("consth " + std::to_string(sort_nid) + " " + hex);
+  return literal_constant(
+    sort_nid,
+    string2integer(hex, 16),
+    "consth " + std::to_string(sort_nid) + " " + hex);
 }
 
 /// 创建零常量
 /// 生成：<nid> zero <sort_nid>
 btor2_nid_t btor2_buildert::zero(btor2_nid_t sort_nid)
 {
-  return add_line("zero " + std::to_string(sort_nid));
+  return literal_constant(sort_nid, 0, "zero " + std::to_string(sort_nid));
 }
 
 /// 创建常量 1
 /// 生成：<nid> one <sort_nid>
 btor2_nid_t btor2_buildert::one(btor2_nid_t sort_nid)
 {
-  return add_line("one " + std::to_string(sort_nid));
+  return literal_constant(sort_nid, 1, "one " + std::to_string(sort_nid));
 }
 
 /// 创建全 1 常量
 /// 生成：<nid> ones <sort_nid>
 btor2_nid_t btor2_buildert::ones(btor2_nid_t sort_nid)
 {
-  return add_line("ones " + std::to_string(sort_nid));
+  const auto width = bitvec_widths.find(sort_nid);
+  if(width == bitvec_widths.end())
+    return intern_expression("ones " + std::to_string(sort_nid));
+  return literal_constant(
+    sort_nid,
+    (mp_integer(1) << width->second) - 1,
+    "ones " + std::to_string(sort_nid));
 }
 
 //=============================================================================
@@ -229,7 +286,19 @@ btor2_nid_t btor2_buildert::unary_op(
   btor2_nid_t sort_nid,
   btor2_nid_t a)
 {
-  return add_line(op + " " + std::to_string(sort_nid) + " " + std::to_string(a));
+  if(is_bitvec_sort(sort_nid))
+    if(const auto value = constant_value(a))
+    {
+      if(op == "not")
+        return constd(
+          sort_nid,
+          bitwise_xor(
+            *value, (mp_integer(1) << bitvec_widths.at(sort_nid)) - 1));
+      if(op == "neg")
+        return constd(sort_nid, -*value);
+    }
+  return intern_expression(
+    op + " " + std::to_string(sort_nid) + " " + std::to_string(a));
 }
 
 /// 通用二元运算符
@@ -240,7 +309,34 @@ btor2_nid_t btor2_buildert::binary_op(
   btor2_nid_t a,
   btor2_nid_t b)
 {
-  return add_line(
+  if(is_bitvec_sort(sort_nid) && (op == "and" || op == "or" || op == "xor"))
+  {
+    if(a == b)
+      return op == "xor" ? zero(sort_nid) : a;
+    const auto lhs = constant_value(a), rhs = constant_value(b);
+    if(lhs && rhs)
+      return constd(
+        sort_nid,
+        op == "and"  ? bitwise_and(*lhs, *rhs)
+        : op == "or" ? bitwise_or(*lhs, *rhs)
+                     : bitwise_xor(*lhs, *rhs));
+    const auto all_ones = (mp_integer(1) << bitvec_widths.at(sort_nid)) - 1;
+    if(lhs)
+    {
+      if(*lhs == 0)
+        return op == "and" ? a : b;
+      if(*lhs == all_ones)
+        return op == "and" ? b : op == "or" ? a : lnot(sort_nid, b);
+    }
+    if(rhs)
+    {
+      if(*rhs == 0)
+        return op == "and" ? b : a;
+      if(*rhs == all_ones)
+        return op == "and" ? a : op == "or" ? b : lnot(sort_nid, a);
+    }
+  }
+  return intern_expression(
     op + " " + std::to_string(sort_nid) + " " + std::to_string(a) + " " +
     std::to_string(b));
 }
@@ -521,9 +617,8 @@ btor2_nid_t btor2_buildert::slice(
   unsigned lower)
 {
   INVARIANT(
-    is_bitvec_sort(sort_nid),
-    "slice requires a bitvec sort, not array");
-  return add_line(
+    is_bitvec_sort(sort_nid), "slice requires a bitvec sort, not array");
+  return intern_expression(
     "slice " + std::to_string(sort_nid) + " " + std::to_string(a) + " " +
     std::to_string(upper) + " " + std::to_string(lower));
 }
@@ -534,10 +629,8 @@ btor2_nid_t btor2_buildert::slice(
 btor2_nid_t
 btor2_buildert::sext(btor2_nid_t sort_nid, btor2_nid_t a, unsigned w)
 {
-  INVARIANT(
-    is_bitvec_sort(sort_nid),
-    "sext requires a bitvec sort, not array");
-  return add_line(
+  INVARIANT(is_bitvec_sort(sort_nid), "sext requires a bitvec sort, not array");
+  return intern_expression(
     "sext " + std::to_string(sort_nid) + " " + std::to_string(a) + " " +
     std::to_string(w));
 }
@@ -548,10 +641,8 @@ btor2_buildert::sext(btor2_nid_t sort_nid, btor2_nid_t a, unsigned w)
 btor2_nid_t
 btor2_buildert::uext(btor2_nid_t sort_nid, btor2_nid_t a, unsigned w)
 {
-  INVARIANT(
-    is_bitvec_sort(sort_nid),
-    "uext requires a bitvec sort, not array");
-  return add_line(
+  INVARIANT(is_bitvec_sort(sort_nid), "uext requires a bitvec sort, not array");
+  return intern_expression(
     "uext " + std::to_string(sort_nid) + " " + std::to_string(a) + " " +
     std::to_string(w));
 }
@@ -569,7 +660,16 @@ btor2_nid_t btor2_buildert::ite(
   btor2_nid_t then_val,
   btor2_nid_t else_val)
 {
-  return add_line(
+  if(then_val == else_val)
+    return then_val;
+  if(const auto value = constant_value(cond))
+  {
+    if(*value == 0)
+      return else_val;
+    if(*value == 1)
+      return then_val;
+  }
+  return intern_expression(
     "ite " + std::to_string(sort_nid) + " " + std::to_string(cond) + " " +
     std::to_string(then_val) + " " + std::to_string(else_val));
 }
@@ -612,7 +712,7 @@ btor2_nid_t btor2_buildert::write(
   btor2_nid_t index,
   btor2_nid_t value)
 {
-  return add_line(
+  return intern_expression(
     "write " + std::to_string(sort_nid) + " " + std::to_string(array) + " " +
     std::to_string(index) + " " + std::to_string(value));
 }

@@ -22,7 +22,10 @@ class symbolt;
 /// Whether values supplied by the program may name C objects without an
 /// explicit address-of expression. This controls the storage universe only;
 /// it does not restrict the runtime pointer values admitted by the model.
-bool has_arbitrary_pointer_input(const goto_programt &, const namespacet &);
+bool has_arbitrary_pointer_input(
+  const goto_programt &,
+  const namespacet &,
+  std::string *reason = nullptr);
 /// Source-object eligibility shared by storage closure and capacity analysis.
 bool is_c_source_object(const symbolt &, const namespacet &);
 
@@ -81,6 +84,14 @@ private:
   btor2_nid_t size_value(const typet &);
   btor2_nid_t pointer_integer(const exprt &);
   btor2_nid_t add_bytes(btor2_nid_t, const exprt &);
+  std::optional<unsigned> bit_field_offset(const exprt &) const;
+  btor2_nid_t load_bit_field(btor2_nid_t, unsigned, unsigned);
+  bool store_bit_field(
+    btor2_nid_t,
+    const typet &,
+    const exprt &,
+    unsigned,
+    btor2_nid_t *assigned_value = nullptr);
   struct initial_lvaluet
   {
     unsigned tag;

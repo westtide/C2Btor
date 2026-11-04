@@ -231,6 +231,132 @@ bool pure_expression(const exprt &expr, const namespacet &ns)
   return true;
 }
 
+// This larger whitelist is only for propagating integer facts. It must not
+// make floating-point assignments eligible for dead-storage projection: an
+// unsupported format or operation must still reach the expression converter.
+bool propagation_expression(const exprt &expr, const namespacet &ns)
+{
+  if(pure_expression(expr, ns))
+    return true;
+  const auto type = follow_tag_type(expr.type(), ns);
+  if(
+    qualified_storage_type(expr.type(), ns) || !is_btor2_block_value_type(type))
+    return false;
+  const auto floating = [&](const exprt &value)
+  {
+    const auto operand_type = follow_tag_type(value.type(), ns);
+    return operand_type.id() == ID_floatbv &&
+           is_btor2_block_value_type(operand_type);
+  };
+  const auto integral = [&](const exprt &value)
+  { return integer(follow_tag_type(value.type(), ns)); };
+  if(expr.id() == ID_symbol)
+  {
+    const symbolt *symbol = nullptr;
+    return !ns.lookup(to_symbol_expr(expr).get_identifier(), symbol) &&
+           symbol && !symbol->is_type && floating(expr) &&
+           !qualified_storage_type(symbol->type, ns) &&
+           (!symbol->is_static_lifetime || symbol->value.is_nil() ||
+            literal_initializer(symbol->value));
+  }
+  if(expr.is_constant())
+    return floating(expr);
+  if(expr.id() == ID_side_effect)
+    return expr.get(ID_statement) == ID_nondet && floating(expr) &&
+           expr.operands().empty();
+
+  const auto &ops = expr.operands();
+  const auto arity = ops.size();
+  bool shape = false;
+  if(expr.id() == ID_if)
+    shape = arity == 3 && integral(ops[0]) && ops[1].type() == expr.type() &&
+            ops[2].type() == expr.type();
+  else if(
+    expr.id() == ID_floatbv_plus || expr.id() == ID_floatbv_minus ||
+    expr.id() == ID_floatbv_mult || expr.id() == ID_floatbv_div)
+    shape = arity == 3 && floating(expr) && ops[0].type() == expr.type() &&
+            ops[1].type() == expr.type() && integral(ops[2]);
+  else if(expr.id() == ID_floatbv_typecast)
+    shape = arity == 2 && integral(ops[1]) &&
+            (floating(expr) || floating(ops[0])) &&
+            is_btor2_block_value_type(follow_tag_type(ops[0].type(), ns));
+  else if(expr.id() == ID_floatbv_round_to_integral)
+    shape = arity == 2 && floating(expr) && ops[0].type() == expr.type() &&
+            integral(ops[1]);
+  else if(expr.id() == "c2btor_sqrt" || expr.id() == "c2btor_fma")
+  {
+    shape = arity == (expr.id() == "c2btor_sqrt" ? 2 : 4) && floating(expr);
+    if(shape)
+    {
+      shape = integral(ops.back());
+      for(std::size_t i = 0; i + 1 < arity; ++i)
+        shape &= ops[i].type() == expr.type();
+    }
+  }
+  else if(expr.id() == "c2btor_remainder" || expr.id() == "c2btor_fmod")
+    shape = arity == 2 && floating(expr) && ops[0].type() == expr.type() &&
+            ops[1].type() == expr.type();
+  else if(
+    expr.id() == ID_unary_minus || expr.id() == ID_unary_plus ||
+    expr.id() == ID_abs)
+    shape = arity == 1 && floating(expr) && ops[0].type() == expr.type();
+  else if(
+    expr.id() == ID_isnan || expr.id() == ID_isinf ||
+    expr.id() == ID_isfinite || expr.id() == ID_isnormal)
+    shape = arity == 1 && integral(expr) && floating(ops[0]);
+  else if(
+    expr.id() == ID_equal || expr.id() == ID_notequal || expr.id() == ID_lt ||
+    expr.id() == ID_le || expr.id() == ID_gt || expr.id() == ID_ge ||
+    expr.id() == ID_ieee_float_equal || expr.id() == ID_ieee_float_notequal)
+    shape = arity == 2 && integral(expr) &&
+            ((floating(ops[0]) && ops[0].type() == ops[1].type()) ||
+             (integral(ops[0]) && integral(ops[1]) &&
+              expr.id() != ID_ieee_float_equal &&
+              expr.id() != ID_ieee_float_notequal));
+  else if(expr.id() == ID_typecast)
+    shape = arity == 1 &&
+            is_btor2_block_value_type(follow_tag_type(ops[0].type(), ns));
+  else
+  {
+    static const symbol_sett unary{ID_bitnot, ID_not};
+    static const symbol_sett binary{
+      ID_minus, ID_div, ID_mod, ID_shl, ID_lshr, ID_ashr, ID_implies};
+    static const symbol_sett variadic{
+      ID_plus, ID_mult, ID_bitand, ID_bitor, ID_bitxor, ID_and, ID_or, ID_xor};
+    shape = integral(expr) && (unary.count(expr.id()) ? arity == 1
+                               : binary.count(expr.id())
+                                 ? arity == 2
+                                 : variadic.count(expr.id()) && arity >= 2);
+    for(const auto &operand : ops)
+      shape &= integral(operand);
+  }
+  if(!shape)
+    return false;
+  for(const auto &operand : ops)
+    if(!propagation_expression(operand, ns))
+      return false;
+  return true;
+}
+
+bool contains_floating_point(const exprt &expr)
+{
+  if(expr.type().id() == ID_floatbv)
+    return true;
+  for(const auto &operand : expr.operands())
+    if(contains_floating_point(operand))
+      return true;
+  return false;
+}
+
+bool explicit_rounding_mode(const exprt &expr)
+{
+  return expr.id() == ID_floatbv_plus || expr.id() == ID_floatbv_minus ||
+         expr.id() == ID_floatbv_mult || expr.id() == ID_floatbv_div ||
+         expr.id() == ID_floatbv_typecast ||
+         expr.id() == ID_floatbv_round_to_integral ||
+         expr.id() == "c2btor_sqrt" || expr.id() == "c2btor_fma";
+}
+
 bool type_has_side_effect(const irept &irep)
 {
   if(irep.id() == ID_side_effect)
@@ -307,9 +433,12 @@ exprt evaluate_constant_binary(exprt expr, const namespacet &ns)
 
 exprt evaluate(const exprt &expr, const factst &facts, const namespacet &ns)
 {
-  // Only scalar integer expressions are constant propagated. In particular,
-  // replacing an address operand with the value of its object is forbidden.
-  if(!integer(follow_tag_type(expr.type(), ns)) || !pure_expression(expr, ns))
+  // Only integer values are facts. Pure IEEE trees may expose integer inputs,
+  // including explicit rounding modes, but are never algebraically simplified.
+  // In particular, replacing an address operand with its object is forbidden.
+  if(
+    !is_btor2_block_value_type(follow_tag_type(expr.type(), ns)) ||
+    !propagation_expression(expr, ns))
     return expr;
   if(expr.id() == ID_side_effect)
     return expr;
@@ -328,6 +457,17 @@ exprt evaluate(const exprt &expr, const factst &facts, const namespacet &ns)
   exprt result = expr;
   for(auto &operand : result.operands())
     operand = evaluate(operand, facts, ns);
+  if(explicit_rounding_mode(result) && !expr.operands().back().is_constant())
+  {
+    const auto value = numeric_cast<mp_integer>(result.operands().back());
+    // A dynamic invalid mode has fresh unspecified rounding choices. A
+    // literal invalid mode is rejected by the converter instead, so retain
+    // the original dynamic operand rather than changing those semantics.
+    if(value.has_value() && (*value < 0 || *value > 4))
+      result.operands().back() = expr.operands().back();
+  }
+  if(contains_floating_point(result))
+    return result;
   if(division_or_shift(result))
     return evaluate_constant_binary(std::move(result), ns);
   if(contains_unsimplified_arithmetic(result))
@@ -345,14 +485,15 @@ void transfer(
     const auto &lhs = ins.assign_lhs();
     const auto rhs = evaluate(ins.assign_rhs(), facts, ns);
     const auto &root = root_object(lhs);
-    bool known_lvalue = root.id() == ID_symbol && !qualified(lhs.type());
+    bool known_lvalue = root.id() == ID_symbol && !qualified(lhs.type()) &&
+                        propagation_expression(root, ns);
     for(const exprt *view = &lhs; view != &root; view = &view->operands()[0])
       known_lvalue &=
         !qualified(view->type()) &&
         (view->id() != ID_index ||
          (follow_tag_type(view->operands()[0].type(), ns).id() == ID_array &&
           pure_expression(to_index_expr(*view).index(), ns)));
-    if(!known_lvalue || !pure_expression(ins.assign_rhs(), ns))
+    if(!known_lvalue || !propagation_expression(ins.assign_rhs(), ns))
     {
       facts.clear();
       return;
@@ -380,7 +521,7 @@ void transfer(
   }
   else if(ins.is_function_call() || ins.is_other() || ins.is_set_return_value())
     facts.clear();
-  else if(ins.has_condition() && !pure_expression(ins.condition(), ns))
+  else if(ins.has_condition() && !propagation_expression(ins.condition(), ns))
     facts.clear();
   // ASSERT is an observation, never a premise for constant propagation.
 }
@@ -501,7 +642,24 @@ void propagate_constants(
   std::unordered_map<const goto_programt::instructiont *, factst> states;
   std::deque<targett> pending;
   auto entry = program.instructions.begin();
-  states.emplace(&*entry, factst{});
+  factst initial;
+  for(const auto &entry : ns.get_symbol_table().symbols)
+  {
+    const auto &symbol = entry.second;
+    if(
+      symbol.is_static_lifetime && symbol.value.is_constant() &&
+      integer(follow_tag_type(symbol.value.type(), ns)) &&
+      scalar_symbol(symbol.symbol_expr(), ns))
+    {
+      auto value = evaluate(
+        typecast_exprt::conditional_cast(symbol.value, symbol.type), {}, ns);
+      if(value.is_constant())
+        initial.emplace(symbol.name, std::move(value));
+    }
+  }
+  // Seed once at function entry. A back edge joins with this state normally;
+  // it must never reset a subsequently assigned static to its initializer.
+  states.emplace(&*entry, std::move(initial));
   pending.push_back(entry);
   while(!pending.empty())
   {

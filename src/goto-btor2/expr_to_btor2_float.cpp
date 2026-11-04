@@ -27,7 +27,8 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 /// 支持边界：
 /// - 算术/向浮点转换支持五种 CBMC IEEE 舍入模式；向整数转换截断到零。
 /// - sqrt/FMA 使用当前模式；remainder/fmod 的精确结果不依赖当前模式。
-/// - binary32/binary64 包含非正规数和渐进下溢；其他格式拒绝。
+/// - binary32/64/128 包含非正规数和渐进下溢；也接受 CBMC 的 79/96 位
+///   隐含首位近似格式；显式首位的 x87 格式仍拒绝。
 /// - 仅编码输入 GOTO 的浮点数据操作，不插入辅助性质或停止条件。
 
 #include "expr_to_btor2.h"
@@ -48,7 +49,8 @@ bool supported_format(const typet &type)
     return true;
   const ieee_float_spect spec(to_floatbv_type(type));
   return !spec.x86_extended &&
-         ((spec.e == 8 && spec.f == 23) || (spec.e == 11 && spec.f == 52));
+         ((spec.e == 8 && spec.f == 23) || (spec.e == 11 && spec.f == 52) ||
+          (spec.e == 15 && (spec.f == 63 || spec.f == 80 || spec.f == 112)));
 }
 } // namespace
 

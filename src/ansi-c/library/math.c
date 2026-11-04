@@ -332,6 +332,13 @@ int __signbitf(float f)
 
 int __signbit(double ld)
 {
+  return __CPROVER_signd(ld);
+}
+
+/* FUNCTION: __signbitl */
+
+int __signbitl(long double ld)
+{
   return __CPROVER_signld(ld);
 }
 
@@ -438,7 +445,7 @@ __CPROVER_HIDE:
 // The variant with long double below is needed for older Macs
 // only; newer ones use __fpclassifyd.
 
-#ifdef __APPLE__
+#ifdef __CPROVER_FPCLASSIFY_LONG_DOUBLE
 int __fpclassify(long double d)
 {
 __CPROVER_HIDE:

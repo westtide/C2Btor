@@ -32,12 +32,18 @@ ieee754_aritht::ieee754_aritht(
   btor2_buildert &builder, std::size_t total_width, btor2_nid_t rounding)
   : b(builder), width(total_width), mode(rounding)
 {
-  PRECONDITION(width == 32 || width == 64);
-  P = width == 32 ? 24 : 53;
-  E = width == 32 ? 8 : 11;
-  // Both formats share enough signed exponent bits for cross-format rebiasing
-  // and the extreme exponents produced by multiplication/division.
-  EW = 11 + 2;
+  PRECONDITION(
+    width == 32 || width == 64 || width == 79 || width == 96 || width == 128);
+  P = width == 32   ? 24
+      : width == 64 ? 53
+      : width == 79 ? 64
+      : width == 96 ? 81
+                    : 113;
+  E = width == 32 ? 8 : width == 64 ? 11 : 15;
+  // Keep binary32/64 circuits at their original exponent work width. Wider
+  // formats need two extra bits for the product exponent and normalization.
+  // Cross-format casts use float_utilst::conversion instead of this width.
+  EW = E <= 11 ? 13 : 17;
   bias = power(2, E - 1) - 1;
 }
 

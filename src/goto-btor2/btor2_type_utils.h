@@ -37,6 +37,11 @@ struct array_dimt
   exprt size;       ///< 数组大小表达式（可能为 nil 表示未知大小）
 };
 
+/// Pure values that may be substituted inside a scalar or logical-array
+/// block. Floating-point values remain packed IEEE bit-vectors and use the
+/// existing exact arithmetic lowering; only binary32/binary64 are supported.
+bool is_btor2_block_value_type(const typet &type);
+
 /// 解析 tag 类型为具体类型
 /// 将 struct_tag → struct, union_tag → union, c_enum_tag → c_enum
 /// @param type 输入类型

@@ -19,8 +19,25 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 
 #include <util/arith_tools.h>
 #include <util/c_types.h>
+#include <util/ieee_float.h>
 #include <util/pointer_offset_size.h>
 #include <util/std_types.h>
+
+bool is_btor2_block_value_type(const typet &type)
+{
+  if(
+    type.id() == ID_bool || type.id() == ID_c_bool ||
+    type.id() == ID_signedbv || type.id() == ID_unsignedbv)
+    return true;
+  if(type.id() != ID_floatbv)
+    return false;
+  const ieee_float_spect format(to_floatbv_type(type));
+  return !format.x86_extended &&
+         ((format.e == 8 && format.f == 23) ||
+          (format.e == 11 && format.f == 52) ||
+          (format.e == 15 &&
+           (format.f == 63 || format.f == 80 || format.f == 112)));
+}
 
 typet follow_tag_type(const typet &type, const namespacet &ns)
 {
