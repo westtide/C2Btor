@@ -187,7 +187,8 @@ void heap_modelt::create_object_states()
       // One packed backing, regardless of the allocation's typed views.
       // Logical size and capacity remain in bytes; rounded tail lanes are
       // inaccessible. Character aliases use local_read/local_write below.
-      append(first_heap_tag + i, capacity, typet{}, cell_bytes);
+      append(
+        first_heap_tag + i, allocation_capacity_for_slot(i), typet{}, cell_bytes);
       if(failed)
         return;
     }

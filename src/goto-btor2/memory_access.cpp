@@ -388,7 +388,9 @@ void memory_accesst::collect(const goto_programt &program)
     error(heap.failure_reason);
   else if(heap.uses_wide_pointer_offsets())
     validate_wide_pointer_representation(program);
-  if(pointer_tag_pruning && heap.has_dynamic_allocations && !failed)
+  const bool refine_capacities = heap.can_refine_allocation_capacities();
+  if((pointer_tag_pruning || refine_capacities) && heap.has_dynamic_allocations &&
+     !failed)
   {
     // Automatic recurrent identities require a separate event-count proof.
     // Declining this optimization leaves the converter's existing behavior.
@@ -396,15 +398,22 @@ void memory_accesst::collect(const goto_programt &program)
       heap.objects.begin(), heap.objects.end(),
       [](const auto &entry) { return entry.second.recurrent; });
     if(recurrent)
-      pointer_tag_facts.reason = "automatic recurrent lifetime";
+    {
+      if(pointer_tag_pruning)
+        pointer_tag_facts.reason = "automatic recurrent lifetime";
+    }
     else
     {
       std::map<irep_idt, unsigned> tags;
       for(const auto &entry : heap.objects)
         tags.emplace(entry.first, entry.second.tag);
-      pointer_tag_facts = infer_memory_pointer_tags(
+      auto facts = infer_memory_pointer_tags(
         program, ns, static_cast<unsigned>(heap.static_identity_count()) + 3,
         tags);
+      if(refine_capacities)
+        heap.refine_allocation_capacities(facts);
+      if(pointer_tag_pruning)
+        pointer_tag_facts = std::move(facts);
     }
   }
   else if(pointer_tag_pruning && !heap.has_dynamic_allocations)

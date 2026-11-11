@@ -57,9 +57,12 @@ class optionst;
   "(goto-btor2-merge-bads)(goto-btor2-no-merge-bads)" \
   "(goto-btor2-lbe)(goto-btor2-no-lbe)" \
   "(goto-btor2-slice-property)(goto-btor2-no-slice-property)" \
+  "(goto-btor2-auto-optimize)(goto-btor2-no-auto-optimize)" \
   "(goto-btor2-initialization):" \
   "(goto-btor2-scalar-slice):" \
   "(goto-btor2-optimize-state)(goto-btor2-no-optimize-state)" \
+  "(goto-btor2-path-sensitive-constants)(goto-btor2-path-sensitive-sets)(goto-btor2-path-sensitive-guards)" \
+  "(goto-btor2-no-path-sensitive-guards)" \
   "(goto-btor2-logical-arrays)(goto-btor2-no-logical-arrays)" \
   "(goto-btor2-no-native-index-reduction)" \
   "(goto-btor2-no-pointer-tag-pruning)" \

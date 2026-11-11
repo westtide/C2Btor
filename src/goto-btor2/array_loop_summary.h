@@ -59,4 +59,12 @@ struct array_loop_summary_reportt
 array_loop_summary_reportt
 summarize_array_loops(goto_programt &, const namespacet &);
 
+/// Preserve assertion reachability for a terminal read-only comparison loop
+/// over closed arrays populated by certified independent fills and copies.
+/// Sample one legal index and one scalar per distinct input snapshot.
+bool summarize_array_check_loop(
+  goto_programt &,
+  const namespacet &,
+  const std::set<irep_idt> &certified_arrays);
+
 #endif

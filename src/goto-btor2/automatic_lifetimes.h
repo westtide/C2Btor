@@ -102,6 +102,24 @@ inline bool automatic_object_reuse_is_safe(
   for(const auto &instruction : program.instructions)
     if(instruction.is_decl())
       declared.insert(instruction.decl_symbol().get_identifier());
+  std::set<irep_idt> bound_parameters;
+  for(const auto &instruction : program.instructions)
+  {
+    if(
+      !instruction.is_assign() ||
+      !instruction.source_location().get_bool("c2btor_parameter_binding") ||
+      instruction.assign_lhs().id() != ID_symbol ||
+      instruction.assign_lhs().type().id() != ID_pointer)
+      continue;
+    const auto id =
+      to_symbol_expr(instruction.assign_lhs()).get_identifier();
+    const symbolt *symbol = nullptr;
+    if(
+      !ns.lookup(id, symbol) && symbol && symbol->is_parameter &&
+      symbol->type.id() == ID_pointer && !symbol->is_static_lifetime &&
+      declared.count(id) && !memory_objects.count(id))
+      bound_parameters.insert(id);
+  }
   std::set<irep_idt> aliases;
   const auto origin = [&](const auto &self, const exprt &e) -> bool
   {
@@ -161,7 +179,8 @@ inline bool automatic_object_reuse_is_safe(
       const symbolt *symbol = nullptr;
       if(
         ns.lookup(id, symbol) || !symbol || symbol->is_static_lifetime ||
-        symbol->is_parameter || !declared.count(id) || memory_objects.count(id))
+        (symbol->is_parameter && !bound_parameters.count(id)) ||
+        !declared.count(id) || memory_objects.count(id))
         return false;
       changed |= aliases.insert(id).second;
     }
@@ -489,9 +508,12 @@ inline bool automatic_object_reuse_is_safe(
         const symbolt *symbol = nullptr;
         if(ns.lookup(id, symbol) || !symbol)
           return true;
-        // An inlined parameter with DECL/assignment is a local value. Its
-        // provenance is checked at the reads below, not at its assignment LHS.
-        if(symbol->is_parameter || !declared.count(id))
+        // A marked inlined binding with retained local storage is not another
+        // entry input. Its actual value still needs the provenance/lifetime
+        // checks below, including aliases dying before their owner.
+        if(
+          (symbol->is_parameter && !bound_parameters.count(id)) ||
+          !declared.count(id))
           return !owner_disjoint_pointer(
             owner_disjoint_pointer, e, pointer_incoming[node]);
       }

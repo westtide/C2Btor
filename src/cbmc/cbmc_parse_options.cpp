@@ -66,6 +66,7 @@ Author: Daniel Kroening, kroening@kroening.com
 
 #include <goto-btor2/goto_btor2.h>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -87,6 +88,97 @@ Author: Daniel Kroening, kroening@kroening.com
 
 namespace
 {
+constexpr std::size_t property_slice_source_line_limit = 50000;
+
+struct btor2_program_scalet
+{
+  std::size_t instructions = 0;
+  std::size_t main_instructions = 0;
+  std::size_t joins = 0;
+  std::size_t guards = 0;
+  std::size_t postdom_pairs = 0;
+  bool indirect_calls = false;
+};
+
+btor2_program_scalet btor2_program_scale(
+  const goto_functionst &functions,
+  const goto_programt &main)
+{
+  btor2_program_scalet scale;
+  // The slicer represents postdominators as per-instruction sets. A straight
+  // line of n instructions can store n*(n+1)/2 entries even with no branches.
+  constexpr std::size_t max_counted_function_size = 8000;
+  for(const auto &function : functions.function_map)
+  {
+    const auto size = function.second.body.instructions.size();
+    scale.instructions += size;
+    const auto bounded = std::min(size, max_counted_function_size);
+    scale.postdom_pairs += bounded * (bounded + 1) / 2;
+  }
+  scale.main_instructions = main.instructions.size();
+  for(const auto &instruction : main.instructions)
+  {
+    scale.joins += instruction.incoming_edges.size() > 1;
+    scale.guards += instruction.is_goto() || instruction.is_assume();
+    scale.indirect_calls |= instruction.is_function_call() &&
+                            instruction.call_function().id() != ID_symbol;
+  }
+  return scale;
+}
+
+bool has_non_integer_source_storage(const symbol_tablet &symbol_table)
+{
+  for(const auto &entry : symbol_table.symbols)
+  {
+    const auto &symbol = entry.second;
+    const auto &file = id2string(symbol.location.get_file());
+    if(
+      !symbol.is_lvalue || symbol.is_type || symbol.is_macro ||
+      symbol.is_auxiliary || file.empty() || file.front() == '<')
+      continue;
+    const auto &type = symbol.type.id();
+    if(
+      type != ID_code && type != ID_signedbv && type != ID_unsignedbv &&
+      type != ID_bool && type != ID_c_bool)
+      return true;
+  }
+  return false;
+}
+
+bool exceeds_property_slice_source_line_limit(
+  const cmdlinet::argst &inputs,
+  message_handlert &message_handler)
+{
+  std::size_t lines = 0;
+  for(const auto &input : inputs)
+  {
+    const auto path = widen_if_needed(input);
+    std::error_code error;
+    if(
+      !std::filesystem::is_regular_file(path, error) ||
+      is_goto_binary(input, message_handler))
+      continue;
+
+    std::ifstream source(path, std::ios::binary);
+    std::array<char, 8192> buffer;
+    char last = '\n';
+    while(source)
+    {
+      source.read(buffer.data(), buffer.size());
+      const auto end = buffer.begin() + source.gcount();
+      if(end == buffer.begin())
+        break;
+      lines += std::count(buffer.begin(), end, '\n');
+      if(lines > property_slice_source_line_limit)
+        return true;
+      last = *(end - 1);
+    }
+    if(last != '\n' && ++lines > property_slice_source_line_limit)
+      return true;
+  }
+  return false;
+}
+
 // Preserve query identities through constant folding and later lowering. Only
 // newly introduced assertions need an ID; removed queries reserve theirs too.
 void label_btor2_properties(
@@ -212,6 +304,7 @@ void cbmc_parse_optionst::set_default_analysis_flags(
 
 void cbmc_parse_optionst::get_command_line_options(optionst &options)
 {
+  const bool bmc_options = !cmdline.isset("goto-btor2");
   // Enable flags that in combination provide analysis with no surprises
   // (expected checks and no unsoundness by missing checks).
   cbmc_parse_optionst::set_default_analysis_flags(
@@ -240,7 +333,9 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   if(cmdline.isset("function"))
     options.set_option("function", cmdline.get_value("function"));
 
-  if(cmdline.isset("cover") && cmdline.isset("unwinding-assertions"))
+  if(
+    bmc_options && cmdline.isset("cover") &&
+    cmdline.isset("unwinding-assertions"))
   {
     log.error()
       << "--cover and --unwinding-assertions must not be given together"
@@ -251,7 +346,8 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   // We want to warn the user that if we are using standard checks (that enables
   // unwinding-assertions) and we did not disable them manually.
   if(
-    cmdline.isset("cover") && !cmdline.isset("no-standard-checks") &&
+    bmc_options && cmdline.isset("cover") &&
+    !cmdline.isset("no-standard-checks") &&
     !cmdline.isset("no-unwinding-assertions"))
   {
     log.warning() << "--cover is incompatible with --unwinding-assertions, so "
@@ -266,12 +362,12 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   // handle it only when we use `--no-standard-checks`, but if we do so, we have
   // already printed a couple times to the screen that `--unwinding-assertions`
   // must be passed because of some activation/sensitive further down below.
-  if(cmdline.isset("unwinding-assertions"))
+  if(bmc_options && cmdline.isset("unwinding-assertions"))
   {
     options.set_option("unwinding-assertions", true);
     options.set_option("paths-symex-explore-all", true);
   }
-  else if(cmdline.isset("no-unwinding-assertions"))
+  else if(bmc_options && cmdline.isset("no-unwinding-assertions"))
   {
     options.set_option("unwinding-assertions", false);
     options.set_option("paths-symex-explore-all", false);
@@ -412,7 +508,7 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   if(cmdline.isset("localize-faults"))
     options.set_option("localize-faults", true);
 
-  if(cmdline.isset("unwind"))
+  if(bmc_options && cmdline.isset("unwind"))
   {
     options.set_option("unwind", cmdline.get_value("unwind"));
     if(
@@ -440,7 +536,7 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
     exit(CPROVER_EXIT_USAGE_ERROR);
   }
 
-  if(cmdline.isset("unwindset"))
+  if(bmc_options && cmdline.isset("unwindset"))
   {
     options.set_option(
       "unwindset", cmdline.get_comma_separated_values("unwindset"));
@@ -466,7 +562,7 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   // all (other) checks supported by goto_check
   PARSE_OPTIONS_GOTO_CHECK(cmdline, options);
 
-  if(cmdline.isset("partial-loops"))
+  if(bmc_options && cmdline.isset("partial-loops"))
   {
     options.set_option("partial-loops", true);
     log.warning()
@@ -508,7 +604,7 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   options.set_option(
     "symex-cache-dereferences", cmdline.isset("symex-cache-dereferences"));
 
-  if(cmdline.isset("incremental-loop"))
+  if(bmc_options && cmdline.isset("incremental-loop"))
   {
     options.set_option(
       "incremental-loop", cmdline.get_value("incremental-loop"));
@@ -629,6 +725,9 @@ int cbmc_parse_optionst::doit()
       {"goto-btor2-slice-property", "goto-btor2-no-slice-property"},
       {"goto-btor2-merge-bads", "goto-btor2-no-merge-bads"},
       {"goto-btor2-optimize-state", "goto-btor2-no-optimize-state"},
+      {"goto-btor2-auto-optimize", "goto-btor2-no-auto-optimize"},
+      {"goto-btor2-path-sensitive-guards",
+       "goto-btor2-no-path-sensitive-guards"},
       {"goto-btor2-logical-arrays", "goto-btor2-no-logical-arrays"},
       {"goto-btor2-array-blocks", "goto-btor2-no-array-blocks"},
       {"goto-btor2-array-loop-summary", "goto-btor2-no-array-loop-summary"},
@@ -691,28 +790,6 @@ int cbmc_parse_optionst::doit()
                   << messaget::eom;
       return CPROVER_EXIT_USAGE_ERROR;
     }
-    // These shared parser options belong to BMC, not transition-system
-    // conversion. Reject them before preprocessing or opening output files.
-    for(const char *option : {
-          "unwind",
-          "unwindset",
-          "unwind-min",
-          "unwind-max",
-          "unwinding-assertions",
-          "no-unwinding-assertions",
-          "partial-loops",
-          "incremental-loop",
-          "ignore-properties-before-unwind-min"})
-    {
-      if(cmdline.isset(option))
-      {
-        log.error() << "--" << option
-                    << " is a BMC option and is not supported with --goto-btor2; "
-                       "BTOR2 represents loops using PC transitions"
-                    << messaget::eom;
-        return CPROVER_EXIT_USAGE_ERROR;
-      }
-    }
   }
 
   array_encoding_optionst array_encoding;
@@ -757,8 +834,7 @@ int cbmc_parse_optionst::doit()
   const bool array_loop_summary =
     !cmdline.isset("goto-btor2-no-array-loop-summary") &&
     (cmdline.isset("goto-btor2-array-loop-summary") ||
-     (array_optimizations && logical_arrays && array_encoding.object_memory &&
-      !array_encoding.bitvectors));
+     (array_optimizations && logical_arrays && array_encoding.object_memory));
   const bool scalar_loop_summary =
     !cmdline.isset("goto-btor2-no-scalar-loop-summary");
   array_encoding.symbolic_heap =
@@ -810,13 +886,10 @@ int cbmc_parse_optionst::doit()
                 << messaget::eom;
     return CPROVER_EXIT_USAGE_ERROR;
   }
-  if(array_loop_summary &&
-     (!logical_arrays || !array_encoding.object_memory ||
-      array_encoding.bitvectors))
+  if(array_loop_summary && (!logical_arrays || !array_encoding.object_memory))
   {
     log.error() << "--goto-btor2-array-loop-summary requires "
-                   "--goto-btor2-logical-arrays, --memory object and "
-                   "--array array|mixed"
+                   "--goto-btor2-logical-arrays and --memory object"
                 << messaget::eom;
     return CPROVER_EXIT_USAGE_ERROR;
   }
@@ -1024,13 +1097,76 @@ int cbmc_parse_optionst::doit()
     btor2_property_optionst properties;
     properties.merge = !cmdline.isset("goto-btor2-no-merge-bads");
     auto main = goto_model.goto_functions.function_map.find(ID_main);
+    const bool default_path_guards =
+      optimize_state && !cmdline.isset("goto-btor2-no-path-sensitive-guards");
+    const auto path_constants =
+      cmdline.isset("goto-btor2-path-sensitive-guards")
+        ? path_constant_modet::GUARDS
+      : cmdline.isset("goto-btor2-path-sensitive-sets")
+        ? path_constant_modet::FINITE_SETS
+      : cmdline.isset("goto-btor2-path-sensitive-constants")
+        ? path_constant_modet::SCALAR
+      : default_path_guards ? path_constant_modet::GUARDS
+                            : path_constant_modet::NONE;
+    bool auto_skip_slice = false;
+    bool auto_skip_callback = false;
+    bool auto_skip_pre_state_propagation = false;
+    bool auto_reduce_proofs = false;
+    if(
+      !cmdline.isset("goto-btor2-no-auto-optimize") &&
+      !array_encoding.bitvectors &&
+      main != goto_model.goto_functions.function_map.end())
+    {
+      const auto scale = btor2_program_scale(
+        goto_model.goto_functions, main->second.body);
+      auto_skip_slice =
+        scale.postdom_pairs >= 32000000 ||
+        (scale.instructions >= 12000 && scale.joins >= 750);
+      // Large models with scalar state have no array or pointer-capacity
+      // proofs to protect. Retain storage projection and all array rewrites.
+      const bool dense_scalar_analysis =
+        scale.main_instructions >= 20000 ||
+        (scale.main_instructions >= 8000 &&
+         (scale.joins >= 750 || scale.guards >= 2000));
+      // Callback propagation can only rewrite GOTO guards. On a long scalar
+      // straight-line region with very few guards, a global must-value pass
+      // has little opportunity to simplify control.
+      const bool sparse_guards = scale.main_instructions >= 8000 &&
+                                 scale.guards <= 16 && !scale.indirect_calls;
+      const bool integer_storage =
+        (dense_scalar_analysis || sparse_guards) &&
+        !has_non_integer_source_storage(goto_model.symbol_table);
+      // Propagation can shrink a difficult solver model even on dense control
+      // flow. Reserve the omission for the larger integer-only programs.
+      auto_skip_pre_state_propagation =
+        scale.main_instructions >= 20000 && integer_storage &&
+        path_constants == path_constant_modet::NONE &&
+        !cmdline.isset("goto-btor2-optimize-state");
+      auto_skip_callback = sparse_guards && integer_storage;
+      auto_reduce_proofs =
+        (dense_scalar_analysis || sparse_guards) && integer_storage;
+      log.status() << "Auto optimization: GOTO instructions="
+                   << scale.instructions << ", main=" << scale.main_instructions
+                   << ", main joins=" << scale.joins
+                   << ", main guards=" << scale.guards
+                   << ", estimated postdominator entries=" << scale.postdom_pairs
+                   << ", costly slice=" << auto_skip_slice
+                   << ", skip scalar propagation="
+                   << auto_skip_pre_state_propagation
+                   << ", skip scalar proofs=" << auto_reduce_proofs
+                   << ", skip callback propagation=" << auto_skip_callback
+                   << messaget::eom;
+    }
     if(cmdline.isset("goto-btor2-map-out") &&
        main != goto_model.goto_functions.function_map.end())
       btor2_capture_source_events(
         main->second.body, namespacet(goto_model.symbol_table),
         properties.source_provenance,
         "post-frontend-lowering-and-inlining; before callback simplification, property slicing and converter optimization");
-    if(
+    if(auto_skip_callback)
+      log.status() << "Skipping callback constant propagation: auto optimization"
+                   << messaget::eom;
+    else if(
       main != goto_model.goto_functions.function_map.end() &&
       !cmdline.isset("nondet-static"))
       simplify_callback_targets(
@@ -1040,7 +1176,26 @@ int cbmc_parse_optionst::doit()
       btor2_record_source_transform(
         main->second.body, properties.source_provenance,
         "callback-target-and-constant-simplification");
-    if(!cmdline.isset("goto-btor2-no-slice-property"))
+    bool slice_property = options.get_bool_option("goto-btor2-slice-property");
+    if(
+      slice_property && !cmdline.isset("goto-btor2-slice-property") &&
+      exceeds_property_slice_source_line_limit(cmdline.args, ui_message_handler))
+    {
+      log.status() << "Skipping property slicing: input source exceeds "
+                   << property_slice_source_line_limit << " lines"
+                   << messaget::eom;
+      slice_property = false;
+    }
+    if(
+      slice_property && auto_skip_slice &&
+      !cmdline.isset("goto-btor2-slice-property"))
+    {
+      log.status() << "Skipping property slicing: auto optimization estimated "
+                      "high dependence-graph cost"
+                   << messaget::eom;
+      slice_property = false;
+    }
+    if(slice_property)
     {
       // Keep the control-flow skeleton when slicing the inlined program.
       // Ordinary post-dominance does not preserve property reachability in
@@ -1134,8 +1289,7 @@ int cbmc_parse_optionst::doit()
       {
         auto record = properties.source_provenance.transformations.end();
         --record;
-        to_json_object(*record)["enabled"] = jsont::json_boolean(
-          !cmdline.isset("goto-btor2-no-slice-property"));
+        to_json_object(*record)["enabled"] = jsont::json_boolean(slice_property);
       }
     }
     if(main != goto_model.goto_functions.function_map.end())
@@ -1248,8 +1402,13 @@ int cbmc_parse_optionst::doit()
           scalar_loop_summary,
           array_loop_summary && array_optimizations &&
             !cmdline.isset("goto-btor2-no-array-pointwise"),
-          !cmdline.isset("goto-btor2-no-polynomial-invariants"),
-          !cmdline.isset("goto-btor2-no-range-cast-lifting")}))
+          !cmdline.isset("goto-btor2-no-polynomial-invariants") &&
+            (!auto_reduce_proofs ||
+             cmdline.isset("goto-btor2-polynomial-invariants")),
+          !cmdline.isset("goto-btor2-no-range-cast-lifting") &&
+            (!auto_reduce_proofs || cmdline.isset("goto-btor2-range-cast-lifting")),
+          path_constants,
+          !auto_skip_pre_state_propagation}))
     {
       // The output streams are opened before conversion; a rejected conversion
       // would leave empty model/map files whose existence could be mistaken
@@ -1758,18 +1917,22 @@ void cbmc_parse_optionst::help()
     " {y--goto-btor2-symbolic-heap-wide-offsets} \t full-width offsets where required (default: on with symbolic heap Arrays; off: --goto-btor2-no-symbolic-heap-wide-offsets)\n"
     " {y--goto-btor2-symbolic-heap-bv-array-fallback} \t allow native Arrays in BV mode (default: off; omit to disable; requires explicitly enabling symbolic heap Arrays)\n"
     " Disabling symbolic storage mechanisms can reduce representable inputs. BV never falls back to native Arrays unless explicitly requested.\n"
-    " Loops use PC transitions; BMC unwinding options are not supported.\n"
+    " Loops use PC transitions.\n"
     "\n"
     "Optimization parameters:\n"
     " All applicable stages default on. Each rewrite still requires its applicability or proof conditions; otherwise original code is retained.\n"
     " {y--goto-btor2-scalar-slice} {unone|dead|liveness} \t scalar cleanup (default: liveness; none disables; dead removes unused scalars without initial-value liveness cleanup)\n"
     " {y--goto-btor2-optimize-state} \t simplify before capacity planning and prune states (default: on; off: --goto-btor2-no-optimize-state)\n"
+    " {y--goto-btor2-path-sensitive-constants} \t restrict path-sensitive propagation to scalar constants\n"
+    " {y--goto-btor2-path-sensitive-sets} \t propagate path-sensitive scalar constants and finite sets of up to eight values\n"
+    " {y--goto-btor2-path-sensitive-guards} \t also reuse bounded compound branch conditions (default with state optimization). Disable with --goto-btor2-no-path-sensitive-guards.\n"
     " {y--goto-btor2-lbe} \t merge acyclic scalar regions (default: on; off: --goto-btor2-no-lbe)\n"
     " {y--goto-btor2-scalar-blocks} \t merge scalar blocks and omit local states (default: on with LBE; off: --goto-btor2-no-scalar-blocks)\n"
-    " {y--goto-btor2-slice-property} \t property-slice GOTO-IR (default: on; off: --goto-btor2-no-slice-property; SAT needs replay)\n"
+    " {y--goto-btor2-slice-property} \t force property slicing (default: on up to 50000 input source lines, subject to auto-optimization). Disable with --goto-btor2-no-slice-property. Replay SAT results.\n"
+    " {y--goto-btor2-auto-optimize} \t select costly analyses by GOTO-IR size and structure (default for Array and Mixed). Disable with --goto-btor2-no-auto-optimize.\n"
     " {y--goto-btor2-logical-arrays} \t separate certified element-only arrays from byte memory (default: on; off: --goto-btor2-no-logical-arrays)\n"
     " {y--goto-btor2-array-blocks} \t merge block-local logical-array accesses (default: on with logical arrays and scalar blocks; off: --goto-btor2-no-array-blocks)\n"
-    " {y--goto-btor2-array-loop-summary} \t summarize certified fills and copies (default: on with logical arrays and object + array|mixed; off: --goto-btor2-no-array-loop-summary)\n"
+    " {y--goto-btor2-array-loop-summary} \t summarize certified array loops (default: on with logical arrays and object memory; off: --goto-btor2-no-array-loop-summary)\n"
     " {y--goto-btor2-scalar-loop-summary} \t summarize certified finite integer loops (default: on; off: --goto-btor2-no-scalar-loop-summary)\n"
     " {y--goto-btor2-no-array-pointwise} \t pointwise Array value propagation defaults on with array-loop-summary; this flag disables it\n"
     " {y--goto-btor2-no-native-index-reduction} \t native Array storage-index narrowing defaults on; this flag disables it; full-width access guards are retained\n"

@@ -107,18 +107,23 @@ bool goto_to_btor2_convertert::convert(
       "array block optimization requires logical arrays and scalar blocks");
     return true;
   }
+  if(
+    optimizations.path_constants != path_constant_modet::NONE &&
+    !optimizations.state_projection)
+  {
+    conversion_error("Path-sensitive constants require pre-state optimization");
+    return true;
+  }
   if(optimizations.scalar_blocks && !large_block_encoding)
   {
     conversion_error("scalar block optimization requires LBE");
     return true;
   }
   if(optimizations.array_loop_summary &&
-     (!optimizations.logical_arrays || !array_encoding.object_memory ||
-      array_encoding.bitvectors))
+     (!optimizations.logical_arrays || !array_encoding.object_memory))
   {
     conversion_error(
-      "array loop summary requires logical arrays, object memory, and "
-      "array or mixed encoding");
+      "array loop summary requires logical arrays and object memory");
     return true;
   }
 
@@ -145,7 +150,12 @@ bool goto_to_btor2_convertert::convert(
                  << messaget::eom;
     btor2_record_source_transform(
       program, property_options.source_provenance, "exact-floating-constant-propagation");
-    pre_state_report = optimize_before_state(program, ns);
+    if(!optimizations.pre_state_constant_propagation)
+      log.status() << "Skipping pre-state constant propagation: auto optimization"
+                   << messaget::eom;
+    pre_state_report = optimize_before_state(
+      program, ns, optimizations.path_constants,
+      optimizations.pre_state_constant_propagation);
     btor2_record_source_transform(
       program, property_options.source_provenance, "pre-state-optimization");
     property_options.unreachable_assertions.insert(
@@ -158,7 +168,11 @@ bool goto_to_btor2_convertert::convert(
                  << " -> " << pre_state_report.after << " instructions; "
                  << pre_state_report.constants_replaced << " constant uses, "
                  << pre_state_report.removed_objects << " unused objects"
-                 << messaget::eom;
+                 << "; " << pre_state_report.folded_guards << " guards folded"
+                 << "; " << pre_state_report.finite_domain_points
+                 << " instructions with finite-domain facts; "
+                 << pre_state_report.reusable_guard_points
+                 << " instructions with reusable guards" << messaget::eom;
     if(!pre_state_report.skipped_reason.empty())
       log.status() << "Pre-state optimization retained the original program: "
                    << pre_state_report.skipped_reason << messaget::eom;
@@ -187,7 +201,9 @@ bool goto_to_btor2_convertert::convert(
   }
   const auto cleanup_after_summary = [&]()
   {
-    const auto after_summary = optimize_before_state(program, ns);
+    const auto after_summary = optimize_before_state(
+      program, ns, optimizations.path_constants,
+      optimizations.pre_state_constant_propagation);
     btor2_record_source_transform(
       program, property_options.source_provenance, "post-summary-pre-state-cleanup");
     property_options.unreachable_assertions.insert(
@@ -320,6 +336,17 @@ bool goto_to_btor2_convertert::convert(
                  << scalar_projection_report.declarations << " declarations, "
                  << scalar_projection_report.lifetimes << " lifetimes"
                  << messaget::eom;
+  }
+  // Source witness recovery currently needs the original array input values.
+  if(
+    optimizations.array_loop_summary && array_encoding.bitvectors &&
+    source_map == nullptr &&
+    summarize_array_check_loop(program, ns, array_summary_report.certified_arrays))
+  {
+    log.status() << "Array check loop summary: sampled one legal index"
+                 << messaget::eom;
+    if(optimizations.state_projection)
+      cleanup_after_summary();
   }
   memory.collect(program);
   if(memory.failed)
@@ -850,6 +877,14 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
   configuration["lbe"] = jsont::json_boolean(large_block_encoding);
   configuration["optimize_state"] =
     jsont::json_boolean(optimizations.state_projection);
+  if(optimizations.path_constants != path_constant_modet::NONE)
+    configuration["path_sensitive_constants"] = jsont::json_boolean(true);
+  if(
+    optimizations.path_constants == path_constant_modet::FINITE_SETS ||
+    optimizations.path_constants == path_constant_modet::GUARDS)
+    configuration["path_sensitive_sets"] = jsont::json_boolean(true);
+  if(optimizations.path_constants == path_constant_modet::GUARDS)
+    configuration["path_sensitive_guards"] = jsont::json_boolean(true);
   configuration["logical_arrays"] =
     jsont::json_boolean(optimizations.logical_arrays);
   configuration["scalar_blocks"] =

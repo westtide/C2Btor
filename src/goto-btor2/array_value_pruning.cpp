@@ -685,7 +685,14 @@ void rewrite(
 std::size_t
 prune_pointwise_array_reads(goto_programt &program, const namespacet &ns)
 {
-  if(program.instructions.empty())
+  // Both fixed and symbolic candidates below originate at an array DECL.
+  // Without one, building per-instruction dominator sets cannot yield a rewrite.
+  if(std::none_of(
+       program.instructions.begin(),
+       program.instructions.end(),
+       [](const goto_programt::instructiont &ins) {
+         return ins.is_decl() && ins.decl_symbol().type().id() == ID_array;
+       }))
     return 0;
   const auto memory = scan_pre_state_memory_symbols(program, ns);
   if(memory.arbitrary_pointer_input)

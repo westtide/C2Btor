@@ -505,23 +505,11 @@ long double sinl(long double x)
 
 /* FUNCTION: sinf */
 
-float __VERIFIER_nondet_float(void);
+float __CPROVER_trigf(float, int);
 
 float sinf(float x)
 {
-  // gross over-approximation
-  float ret=__VERIFIER_nondet_float();
-
-  if(__CPROVER_isinff(x) || __CPROVER_isnanf(x))
-    __CPROVER_assume(__CPROVER_isnanf(ret));
-  else
-  {
-    __CPROVER_assume(ret<=1);
-    __CPROVER_assume(ret>=-1);
-    __CPROVER_assume(x!=0 || ret==0);
-  }
-
-  return ret;
+  return __CPROVER_trigf(x, 0);
 }
 
 /* FUNCTION: cos */
@@ -568,24 +556,12 @@ long double cosl(long double x)
 
 /* FUNCTION: cosf */
 
-float __VERIFIER_nondet_float(void);
+float __CPROVER_trigf(float, int);
 
 float cosf(float x)
 {
 __CPROVER_hide:;
-  // gross over-approximation
-  float ret=__VERIFIER_nondet_float();
-
-  if(__CPROVER_isinff(x) || __CPROVER_isnanf(x))
-    __CPROVER_assume(__CPROVER_isnanf(ret));
-  else
-  {
-    __CPROVER_assume(ret<=1);
-    __CPROVER_assume(ret>=-1);
-    __CPROVER_assume(x!=0 || ret==1);
-  }
-
-  return ret;
+  return __CPROVER_trigf(x, 1);
 }
 
 /* FUNCTION: __builtin_nan */
@@ -1864,7 +1840,8 @@ long long int llroundl(long double x)
 double modf(double x, double *iptr)
 {
   *iptr = __CPROVER_round_to_integrald(x, 3); // FE_TOWARDZERO
-  return (x - *iptr);
+  // ESBMC libm/modf.c: infinities have a signed-zero fractional part.
+  return copysign(__CPROVER_isinfd(x) ? 0.0 : x - *iptr, x);
 }
 
 /* FUNCTION: modff */
@@ -1882,7 +1859,7 @@ double modf(double x, double *iptr)
 float modff(float x, float *iptr)
 {
   *iptr = __CPROVER_round_to_integralf(x, 3); // FE_TOWARDZERO
-  return (x - *iptr);
+  return copysignf(__CPROVER_isinff(x) ? 0.0f : x - *iptr, x);
 }
 
 
@@ -1901,7 +1878,7 @@ float modff(float x, float *iptr)
 long double modfl(long double x, long double *iptr)
 {
   *iptr = __CPROVER_round_to_integralld(x, 3); // FE_TOWARDZERO
-  return (x - *iptr);
+  return copysignl(__CPROVER_isinfld(x) ? 0.0L : x - *iptr, x);
 }
 
 
@@ -2146,14 +2123,11 @@ double exp2(double x)
 
 /* FUNCTION: exp2f */
 
-#ifndef __CPROVER_MATH_H_INCLUDED
-#  include <math.h>
-#  define __CPROVER_MATH_H_INCLUDED
-#endif
+float __CPROVER_exp_familyf(float, int);
 
 float exp2f(float x)
 {
-  return powf(2.0f, x);
+  return __CPROVER_exp_familyf(x, 1);
 }
 
 /* FUNCTION: exp2l */
@@ -2247,72 +2221,11 @@ double exp(double x)
 
 /* FUNCTION: expf */
 
-#ifndef __CPROVER_MATH_H_INCLUDED
-#  ifdef _WIN32
-#    define _USE_MATH_DEFINES
-#  endif
-#  include <math.h>
-#  define __CPROVER_MATH_H_INCLUDED
-#endif
-
-#ifndef __CPROVER_STDINT_H_INCLUDED
-#  include <stdint.h>
-#  define __CPROVER_STDINT_H_INCLUDED
-#endif
-
-#ifndef __CPROVER_ERRNO_H_INCLUDED
-#  include <errno.h>
-#  define __CPROVER_ERRNO_H_INCLUDED
-#endif
-
-int32_t __VERIFIER_nondet_int32_t(void);
+float __CPROVER_exp_familyf(float, int);
 
 float expf(float x)
 {
-  if(__CPROVER_isnanf(x) || (__CPROVER_isinff(x) && !__CPROVER_signf(x)))
-    return x;
-  else if(__CPROVER_isinff(x) && __CPROVER_signf(x))
-    return +0.0f;
-  // underflow/overflow when the result is not representable in 8 exponent bits
-  else if(x < -128.0f * (float)M_LN2)
-  {
-    errno = ERANGE;
-    return 0.0f;
-  }
-  else if(x > 128.0f * (float)M_LN2)
-  {
-    errno = ERANGE;
-#pragma CPROVER check push
-#pragma CPROVER check disable "float-overflow"
-    return HUGE_VALF;
-#pragma CPROVER check pop
-  }
-
-  // 23 is 32 - 1 sign bit - 8 exponent bits
-  int32_t bias = (1 << 23) * ((1 << 7) - 1);
-  int32_t exp_a_x = (int32_t)(x / (float)M_LN2 * (float)(1 << 23)) + bias;
-  // 722019 is 2^23 * [1 - [ln(ln(2)) + 1] / ln(2)] rounded up -- see Appendix
-  // of Schraudolph's paper
-  int32_t lower = exp_a_x - 722019;
-  int32_t upper = exp_a_x + 1;
-  int32_t result = __VERIFIER_nondet_int32_t();
-  __CPROVER_assume(result >= lower);
-  __CPROVER_assume(result <= upper);
-
-#ifndef _MSC_VER
-  _Static_assert
-#else
-  static_assert
-#endif
-    (sizeof(float) == sizeof(int32_t),
-     "bit width of float and int32_t should match");
-  union U
-  {
-    float f;
-    int32_t i;
-  };
-  union U u = {.i = result};
-  return u.f;
+  return __CPROVER_exp_familyf(x, 0);
 }
 
 /* FUNCTION: expl */
@@ -2468,66 +2381,11 @@ double log(double x)
 
 /* FUNCTION: logf */
 
-#ifndef __CPROVER_MATH_H_INCLUDED
-#  ifdef _WIN32
-#    define _USE_MATH_DEFINES
-#  endif
-#  include <math.h>
-#  define __CPROVER_MATH_H_INCLUDED
-#endif
-
-#ifndef __CPROVER_STDINT_H_INCLUDED
-#  include <stdint.h>
-#  define __CPROVER_STDINT_H_INCLUDED
-#endif
-
-#ifndef __CPROVER_ERRNO_H_INCLUDED
-#  include <errno.h>
-#  define __CPROVER_ERRNO_H_INCLUDED
-#endif
-
-int32_t __VERIFIER_nondet_int32_t(void);
+float __CPROVER_logf(float);
 
 float logf(float x)
 {
-  if(__CPROVER_isnanf(x) || (__CPROVER_isinff(x) && !__CPROVER_signf(x)))
-    return x;
-  else if(x == 1.0f)
-    return +0.0f;
-  else if(fpclassify(x) == FP_ZERO)
-  {
-    errno = ERANGE;
-#pragma CPROVER check push
-#pragma CPROVER check disable "float-overflow"
-    return -HUGE_VALF;
-#pragma CPROVER check pop
-  }
-  else if(__CPROVER_signf(x))
-  {
-    errno = EDOM;
-#pragma CPROVER check push
-#pragma CPROVER check disable "float-div-by-zero"
-    return 0.0f / 0.0f;
-#pragma CPROVER check pop
-  }
-
-#ifndef _MSC_VER
-  _Static_assert
-#else
-  static_assert
-#endif
-    (sizeof(float) == sizeof(int32_t),
-     "bit width of float and int32_t should match");
-  // https://martin.ankerl.com/2007/10/04/optimized-pow-approximation-for-java-and-c-c/
-  union
-  {
-    float f;
-    int32_t i;
-  } u = {x};
-  int32_t bias = (1 << 23) * ((1 << 7) - 1);
-  int32_t exp_c = __VERIFIER_nondet_int32_t();
-  __CPROVER_assume(exp_c >= -722019 && exp_c <= 1);
-  return ((float)u.i - (float)(bias + exp_c)) * (float)M_LN2 / (float)(1 << 23);
+  return __CPROVER_logf(x);
 }
 
 /* FUNCTION: logl */

@@ -11,6 +11,7 @@
 #include <util/simplify_expr.h>
 
 #include "goto_btor2_unroll.h"
+#include "memory_pointer_tags.h"
 
 #include <algorithm>
 #include <limits>
@@ -152,7 +153,10 @@ void heap_modelt::plan_capacity(const goto_programt &program)
   std::map<irep_idt, exprt> sizes;
   for(const auto &entry : objects)
     sizes.emplace(entry.first, entry.second.size);
-  capacity_bounds = infer_memory_capacity(program, ns, sizes);
+  // Scalar-only transitions have no object extent or allocation site to bound.
+  capacity_bounds = sizes.empty() && !has_dynamic_allocations
+                      ? memory_capacity_boundst{}
+                      : infer_memory_capacity(program, ns, sizes);
   // Widen only when the old offset domain cannot hold the allocation extent.
   // Ordinary bounded allocations retain their existing machine-pointer bytes
   // and serialization rules even when symbolic-heap support is enabled.
@@ -308,6 +312,45 @@ std::size_t heap_modelt::allocation_capacity() const
   if(array_encoding.max_object_bytes)
     return *array_encoding.max_object_bytes;
   return numeric_cast_v<std::size_t>(capacity_bounds.allocation);
+}
+
+bool heap_modelt::can_refine_allocation_capacities() const
+{
+  return array_encoding.bitvectors && !symbolic_allocation_storage &&
+         !array_encoding.max_object_bytes && capacity_bounds.allocation_complete &&
+         storage_slots > 1;
+}
+
+void heap_modelt::refine_allocation_capacities(const memory_pointer_tagst &facts)
+{
+  if(!facts.enabled)
+    return;
+
+  const auto first_tag = static_cast<unsigned>(static_identity_count()) + 3;
+  std::vector<std::optional<std::size_t>> capacities(storage_slots);
+  for(const auto &site : capacity_bounds.allocation_sizes)
+  {
+    const auto tags = facts.allocations.find(site.instruction);
+    // A site without a tag proof could allocate into any slot.
+    if(!site.interval || tags == facts.allocations.end() || tags->second.empty())
+      return;
+    const auto bytes = numeric_cast_v<std::size_t>(site.interval->second);
+    for(const auto tag : tags->second)
+    {
+      if(tag < first_tag || tag - first_tag >= storage_slots)
+        return;
+      auto &capacity = capacities[tag - first_tag];
+      capacity = std::max(capacity.value_or(0), bytes);
+    }
+  }
+  allocation_slot_capacities = std::move(capacities);
+}
+
+std::size_t heap_modelt::allocation_capacity_for_slot(unsigned slot) const
+{
+  if(!allocation_slot_capacities.empty() && allocation_slot_capacities[slot])
+    return *allocation_slot_capacities[slot];
+  return allocation_capacity();
 }
 
 heap_modelt::updatet &heap_modelt::update(btor2_nid_t state)
@@ -1073,7 +1116,7 @@ bool heap_modelt::prepare_packed_objects()
   if(has_dynamic_allocations && storage_slots != 0)
   {
     for(unsigned i = 0; i < storage_slots; ++i)
-      if(!append(first_heap_tag + i, mp_integer(allocation_capacity())))
+      if(!append(first_heap_tag + i, mp_integer(allocation_capacity_for_slot(i))))
         return false;
   }
   // A zero-byte program still needs a legal (positive-width) dummy BV state.

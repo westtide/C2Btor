@@ -338,6 +338,119 @@ std::optional<nondet_fillt> independent_nondet_fill(
   }
   return result;
 }
+std::vector<loopt> counted_loops(
+  const std::vector<goto_programt::targett> &order,
+  const std::map<const instructiont *, std::size_t> &positions,
+  const environmentt &constants,
+  const std::set<irep_idt> &addressed)
+{
+  std::vector<loopt> loops;
+  for(std::size_t back = 0; back < order.size(); ++back)
+  {
+    const auto &jump = *order[back];
+    if(!jump.is_goto() || jump.condition() != true || jump.targets.size() != 1)
+      continue;
+    const auto head = positions.at(&*jump.targets.front());
+    if(head == 0 || head >= back)
+      continue;
+    const auto &header = *order[head];
+    if(
+      !header.is_goto() || header.targets.size() != 1 ||
+      positions.at(&*header.targets.front()) != back + 1)
+      continue;
+    exprt relation = header.condition();
+    bool negated = false;
+    if(relation.id() == ID_not && relation.operands().size() == 1)
+    {
+      relation = relation.operands()[0];
+      negated = true;
+    }
+    // The header branches on exit, so NOT(i <= bound) and i > bound
+    // describe the same increasing counted loop.
+    irep_idt comparison = relation.id();
+    if(!negated)
+      comparison = comparison == ID_gt   ? ID_le
+                   : comparison == ID_ge ? ID_lt
+                                         : irep_idt();
+    if(
+      (comparison != ID_lt && comparison != ID_le) ||
+      relation.operands().size() != 2 ||
+      relation.operands()[0].id() != ID_symbol)
+      continue;
+    const auto &counter_expr = to_symbol_expr(relation.operands()[0]);
+    const auto counter = counter_expr.get_identifier();
+    if(
+      addressed.count(counter) ||
+      !integer_type(counter_expr.type()) || qualified(counter_expr.type()))
+      continue;
+    std::size_t init = head - 1, step = back - 1;
+    while(init > 0 && harmless(*order[init]))
+      --init;
+    while(step > head && harmless(*order[step]))
+      --step;
+    if(
+      !order[init]->is_assign() || order[init]->assign_lhs() != counter_expr ||
+      !order[step]->is_assign() || order[step]->assign_lhs() != counter_expr)
+      continue;
+    const auto initial = evaluate(order[init]->assign_rhs(), constants);
+    const auto threshold = evaluate(relation.operands()[1], constants);
+    if(
+      !initial || initial->lo != initial->hi || !threshold ||
+      threshold->lo != threshold->hi)
+      continue;
+    const mp_integer last = threshold->hi - (comparison == ID_lt ? 1 : 0);
+    if(last < initial->lo)
+      continue;
+    environmentt body = constants;
+    body[counter] = {initial->lo, last};
+    const auto delta = affine(order[step]->assign_rhs(), counter, body);
+    if(
+      !delta || delta->coefficient != 1 || delta->constant != 1 ||
+      !in_type({initial->lo, last + 1}, counter_expr.type()))
+      continue;
+    bool valid = true;
+    for(std::size_t i = 0; i < order.size() && valid; ++i)
+    {
+      const auto &ins = *order[i];
+      if(
+        i > head && i < back && i != step &&
+        ((ins.is_assign() && ins.assign_lhs().id() == ID_symbol &&
+          to_symbol_expr(ins.assign_lhs()).get_identifier() == counter) ||
+         (ins.is_decl() && ins.decl_symbol().get_identifier() == counter) ||
+         (ins.is_dead() && ins.dead_symbol().get_identifier() == counter)))
+        valid = false;
+      for(const auto &target : ins.targets)
+      {
+        const auto destination = positions.at(&*target);
+        // The initial value is established by `init`, not by a harmless
+        // location between that assignment and the header. An outside edge
+        // into such a location would bypass the initialization as surely as
+        // an outside edge directly to the header.
+        if(destination > init && destination <= back && (i < head || i > back))
+          valid = false;
+        // A jump into the body from the header/earlier iteration would
+        // bypass the range-establishing guard.
+        if(
+          i >= head && i <= back && destination > head && destination <= back &&
+          destination <= i)
+          valid = false;
+      }
+    }
+    if(valid)
+      loops.push_back(
+        {init,
+         head,
+         back,
+         step,
+         counter,
+         counter_expr.type(),
+         initial->lo,
+         last,
+         last + 1,
+         last - initial->lo + 1});
+  }
+  return loops;
+}
 } // namespace
 
 array_loop_summary_reportt
@@ -421,111 +534,8 @@ summarize_array_loops(goto_programt &program, const namespacet &ns)
     else
       ++it;
 
-  std::vector<loopt> loops;
-  for(std::size_t back = 0; back < order.size(); ++back)
-  {
-    const auto &jump = *order[back];
-    if(!jump.is_goto() || jump.condition() != true || jump.targets.size() != 1)
-      continue;
-    const auto head = positions.at(&*jump.targets.front());
-    if(head == 0 || head >= back)
-      continue;
-    const auto &header = *order[head];
-    if(
-      !header.is_goto() || header.targets.size() != 1 ||
-      positions.at(&*header.targets.front()) != back + 1)
-      continue;
-    exprt relation = header.condition();
-    bool negated = false;
-    if(relation.id() == ID_not && relation.operands().size() == 1)
-    {
-      relation = relation.operands()[0];
-      negated = true;
-    }
-    // The header branches on exit, so NOT(i <= bound) and i > bound
-    // describe the same increasing counted loop.
-    irep_idt comparison = relation.id();
-    if(!negated)
-      comparison = comparison == ID_gt   ? ID_le
-                   : comparison == ID_ge ? ID_lt
-                                         : irep_idt();
-    if(
-      (comparison != ID_lt && comparison != ID_le) ||
-      relation.operands().size() != 2 ||
-      relation.operands()[0].id() != ID_symbol)
-      continue;
-    const auto &counter_expr = to_symbol_expr(relation.operands()[0]);
-    const auto counter = counter_expr.get_identifier();
-    if(
-      memory.addressed_symbols.count(counter) ||
-      !integer_type(counter_expr.type()) || qualified(counter_expr.type()))
-      continue;
-    std::size_t init = head - 1, step = back - 1;
-    while(init > 0 && harmless(*order[init]))
-      --init;
-    while(step > head && harmless(*order[step]))
-      --step;
-    if(
-      !order[init]->is_assign() || order[init]->assign_lhs() != counter_expr ||
-      !order[step]->is_assign() || order[step]->assign_lhs() != counter_expr)
-      continue;
-    const auto initial = evaluate(order[init]->assign_rhs(), constants);
-    const auto threshold = evaluate(relation.operands()[1], constants);
-    if(
-      !initial || initial->lo != initial->hi || !threshold ||
-      threshold->lo != threshold->hi)
-      continue;
-    const mp_integer last = threshold->hi - (comparison == ID_lt ? 1 : 0);
-    if(last < initial->lo)
-      continue;
-    environmentt body = constants;
-    body[counter] = {initial->lo, last};
-    const auto delta = affine(order[step]->assign_rhs(), counter, body);
-    if(
-      !delta || delta->coefficient != 1 || delta->constant != 1 ||
-      !in_type({initial->lo, last + 1}, counter_expr.type()))
-      continue;
-    bool valid = true;
-    for(std::size_t i = 0; i < order.size() && valid; ++i)
-    {
-      const auto &ins = *order[i];
-      if(
-        i > head && i < back && i != step &&
-        ((ins.is_assign() && ins.assign_lhs().id() == ID_symbol &&
-          to_symbol_expr(ins.assign_lhs()).get_identifier() == counter) ||
-         (ins.is_decl() && ins.decl_symbol().get_identifier() == counter) ||
-         (ins.is_dead() && ins.dead_symbol().get_identifier() == counter)))
-        valid = false;
-      for(const auto &target : ins.targets)
-      {
-        const auto destination = positions.at(&*target);
-        // The initial value is established by `init`, not by a harmless
-        // location between that assignment and the header. An outside edge
-        // into such a location would bypass the initialization as surely as
-        // an outside edge directly to the header.
-        if(destination > init && destination <= back && (i < head || i > back))
-          valid = false;
-        // A jump into the body from the header/earlier iteration would
-        // bypass the range-establishing guard.
-        if(
-          i >= head && i <= back && destination > head && destination <= back &&
-          destination <= i)
-          valid = false;
-      }
-    }
-    if(valid)
-      loops.push_back(
-        {init,
-         head,
-         back,
-         step,
-         counter,
-         counter_expr.type(),
-         initial->lo,
-         last,
-         last + 1,
-         last - initial->lo + 1});
-  }
+  const auto loops =
+    counted_loops(order, positions, constants, memory.addressed_symbols);
 
   // Earlier certified summaries can occur in a later candidate's use closure.
   // They have already proved that extending their writes to the complete
@@ -804,4 +814,219 @@ summarize_array_loops(goto_programt &program, const namespacet &ns)
     program.update();
   }
   return report;
+}
+
+namespace
+{
+bool contains_array(const exprt &expr)
+{
+  return expr.type().id() == ID_array ||
+         std::any_of(expr.operands().begin(), expr.operands().end(), contains_array);
+}
+
+bool scalar_check_guard(const exprt &expr, const symbol_exprt &sample)
+{
+  if(expr.id() == ID_constant || expr == sample)
+    return true;
+  return (expr.id() == ID_not || expr.id() == ID_equal ||
+          expr.id() == ID_notequal || expr.id() == ID_typecast) &&
+         std::all_of(expr.operands().begin(), expr.operands().end(),
+                     [&](const exprt &operand) {
+                       return scalar_check_guard(operand, sample);
+                     });
+}
+
+exprt *element_comparison(exprt &expr)
+{
+  auto *test = &expr;
+  while(true)
+  {
+    if(test->id() == ID_typecast && test->operands().size() == 1)
+      test = &test->operands()[0];
+    else if(
+      test->id() == ID_if && test->operands().size() == 3 &&
+      test->operands()[1].id() == ID_constant &&
+      test->operands()[2].id() == ID_constant)
+      test = &test->operands()[0];
+    else
+      break;
+  }
+  return (test->id() == ID_equal || test->id() == ID_notequal) &&
+             test->operands().size() == 2
+           ? test
+           : nullptr;
+}
+
+side_effect_expr_nondett check_sample(
+  const typet &type,
+  const source_locationt &location,
+  const irep_idt &label)
+{
+  side_effect_expr_nondett value(type, location);
+  value.set("C_c2btor_array_check_sample", label);
+  return value;
+}
+} // namespace
+
+bool summarize_array_check_loop(
+  goto_programt &program,
+  const namespacet &ns,
+  const std::set<irep_idt> &certified_arrays)
+{
+  if(certified_arrays.empty())
+    return false;
+  std::vector<goto_programt::targett> order;
+  std::map<const instructiont *, std::size_t> positions;
+  for(auto it = program.instructions.begin(); it != program.instructions.end();
+      ++it)
+  {
+    positions.emplace(&*it, order.size());
+    order.push_back(it);
+  }
+  const auto memory = scan_pre_state_memory_symbols(program, ns);
+  const auto loops = counted_loops(order, positions, {}, memory.addressed_symbols);
+  if(memory.arbitrary_pointer_input || loops.size() != 1)
+    return false;
+  const auto &loop = loops.front();
+  const symbol_exprt counter(loop.counter, loop.counter_type);
+
+  // The tail cannot observe the choice of iteration or the discarded arrays.
+  for(auto i = loop.back + 1; i < order.size(); ++i)
+    if(
+      !harmless(*order[i]) && !order[i]->is_dead() &&
+      !order[i]->is_end_function())
+      return false;
+
+  std::vector<goto_programt::targett> body;
+  for(auto i = loop.head + 1; i < loop.step; ++i)
+    if(!harmless(*order[i]))
+      body.push_back(order[i]);
+  exprt *test = nullptr;
+  if(body.size() == 1 && body[0]->is_assert())
+    test = element_comparison(body[0]->condition_nonconst());
+  else if(
+    body.size() == 4 && body[0]->is_assign() &&
+    body[0]->assign_lhs().id() == ID_symbol &&
+    integer_type(body[0]->assign_lhs().type()) &&
+    !qualified(body[0]->assign_lhs().type()) &&
+    !memory.addressed_symbols.count(
+      to_symbol_expr(body[0]->assign_lhs()).get_identifier()) &&
+    body[1]->is_goto() && body[1]->targets.size() == 1 &&
+    body[1]->targets.front() == order[loop.step] &&
+    scalar_check_guard(
+      body[1]->condition(), to_symbol_expr(body[0]->assign_lhs())) &&
+    body[2]->is_assert() && body[2]->condition().is_false() &&
+    body[3]->is_assume() && body[3]->condition().is_false())
+    test = element_comparison(body[0]->assign_rhs_nonconst());
+  if(!test)
+    return false;
+
+  // Model a straight-line prefix as snapshot origins. A copy keeps the origin
+  // it saw at assignment time even if the original array is assigned again.
+  std::map<irep_idt, goto_programt::targett> snapshots;
+  std::set<irep_idt> arrays;
+  std::vector<goto_programt::targett> array_instructions;
+  for(std::size_t i = 0; i < loop.init; ++i)
+  {
+    const auto ins = order[i];
+    if(harmless(*ins))
+      continue;
+    if(ins->is_decl())
+    {
+      const auto &decl = ins->decl_symbol();
+      if(decl.type().id() != ID_array)
+        continue;
+      const auto &id = decl.get_identifier();
+      if(!certified_arrays.count(id) || memory.addressed_symbols.count(id) ||
+         qualified(decl.type()) || !arrays.insert(id).second)
+        return false;
+      array_instructions.push_back(ins);
+      continue;
+    }
+    if(ins->is_dead() && ins->dead_symbol().type().id() != ID_array)
+      continue;
+    if(!ins->is_assign() || ins->assign_lhs().id() != ID_symbol)
+      return false;
+    const auto &lhs = to_symbol_expr(ins->assign_lhs());
+    const auto &rhs = ins->assign_rhs();
+    const bool nondet =
+      rhs.id() == ID_side_effect && rhs.get(ID_statement) == ID_nondet;
+    if(lhs.type().id() != ID_array)
+    {
+      if(contains_array(rhs) || (!nondet && !pure_tree(rhs)))
+        return false;
+      continue;
+    }
+    const auto &id = lhs.get_identifier();
+    if(!arrays.count(id) || lhs.type() != rhs.type())
+      return false;
+    if(
+      nondet && !ins->source_location().get("c2btor_nondet_summary_group").empty())
+      snapshots.insert_or_assign(id, ins);
+    else if(
+      ins->code().get_bool("c2btor_certified_array_copy") &&
+      rhs.id() == ID_symbol)
+    {
+      const auto source = snapshots.find(to_symbol_expr(rhs).get_identifier());
+      if(source == snapshots.end())
+        return false;
+      snapshots.insert_or_assign(id, source->second);
+    }
+    else
+      return false;
+    array_instructions.push_back(ins);
+  }
+
+  std::vector<goto_programt::targett> origins;
+  for(const auto &operand : test->operands())
+  {
+    if(operand.id() != ID_index || !integer_type(operand.type()))
+      return false;
+    const auto &index = to_index_expr(operand);
+    if(index.index() != counter || index.array().id() != ID_symbol ||
+       index.array().type().id() != ID_array)
+      return false;
+    const auto &array = to_symbol_expr(index.array());
+    const auto &type = to_array_type(array.type());
+    const auto extent = evaluate(type.size(), {});
+    const auto origin = snapshots.find(array.get_identifier());
+    if(!extent || loop.initial < 0 || loop.last >= extent->lo ||
+       type.element_type() != operand.type() || origin == snapshots.end())
+      return false;
+    origins.push_back(origin->second);
+  }
+  if(origins[0] == origins[1])
+    *test = from_integer(test->id() == ID_equal ? 1 : 0, test->type());
+  else
+    for(std::size_t i = 0; i < origins.size(); ++i)
+    {
+      const auto &origin = *origins[i];
+      test->operands()[i] = check_sample(
+        test->operands()[i].type(), origin.source_location(),
+        to_symbol_expr(origin.assign_lhs()).get_identifier());
+    }
+
+  // Any failing original iteration is a legal choice here. Conversely a
+  // sampled failure extends to complete independent input arrays; earlier
+  // failing iterations, if any, already reach the same source assertion.
+  auto &init = *order[loop.init];
+  init.assign_rhs_nonconst() =
+    check_sample(counter.type(), init.source_location(), "index");
+  order[loop.head]->condition_nonconst() = or_exprt(
+    binary_relation_exprt(
+      counter, ID_lt, from_integer(loop.initial, counter.type())),
+    binary_relation_exprt(
+      counter, ID_gt, from_integer(loop.last, counter.type())));
+  order[loop.step]->assign_rhs_nonconst() = from_integer(loop.final, counter.type());
+  order[loop.back]->turn_into_skip();
+  for(const auto ins : array_instructions)
+    ins->turn_into_skip();
+  for(auto i = loop.back + 1; i < order.size(); ++i)
+    if(
+      order[i]->is_dead() &&
+      arrays.count(order[i]->dead_symbol().get_identifier()))
+      order[i]->turn_into_skip();
+  remove_skip(program);
+  program.update();
+  return true;
 }

@@ -15,8 +15,11 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
+
+struct memory_pointer_tagst;
 
 /// Byte-addressed object storage. All views of an object share these states.
 /// Object identities are never reused. Storage/identity support is checked
@@ -65,6 +68,8 @@ public:
   }
   bool supports_runtime_object_reset() const { return array_encoding.object_memory; }
   void plan_capacity(const goto_programt &program);
+  bool can_refine_allocation_capacities() const;
+  void refine_allocation_capacities(const memory_pointer_tagst &);
   void create_states();
   void finish_initialization();
   void begin(unsigned pc, btor2_nid_t guard);
@@ -116,6 +121,8 @@ private:
   mp_integer object_capacity(const objectt &) const;
   unsigned storage_element_bytes(const typet &) const;
   std::size_t allocation_capacity() const;
+  std::size_t allocation_capacity_for_slot(unsigned slot) const;
+  std::vector<std::optional<std::size_t>> allocation_slot_capacities;
   struct packed_objectt
   {
     unsigned tag;

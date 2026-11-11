@@ -245,6 +245,14 @@ void project_dead_initial_values(
   for(std::size_t i = 0; i < instructions.size(); ++i)
   {
     auto &ins = *instructions[i];
+    // Pointer scope events are proof inputs for the later storage-reuse
+    // certificate, even when the declaration's arbitrary value is dead.
+    const exprt *lifetime_symbol = ins.is_decl() ? &ins.decl_symbol()
+                                  : ins.is_dead() ? &ins.dead_symbol()
+                                                  : nullptr;
+    if(lifetime_symbol &&
+       follow_tag_type(lifetime_symbol->type(), ns).id() == ID_pointer)
+      continue;
     if(ins.is_decl() && pure.scalar(ins.decl_symbol()) &&
        !live[i].out.count(ins.decl_symbol().get_identifier()))
     {

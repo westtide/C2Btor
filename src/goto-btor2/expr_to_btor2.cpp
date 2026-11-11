@@ -773,7 +773,10 @@ btor2_nid_t expr_to_btor2t::convert_nondet(const side_effect_exprt &expr)
     return 0;
   }
 
-  const std::string name = "nondet_" + std::to_string(nondet_counter++);
+  const auto sample = expr.get("C_c2btor_array_check_sample");
+  const std::string name =
+    (sample.empty() ? "nondet_" : "__c2btor_array_check_" + id2string(sample) + "$") +
+    std::to_string(nondet_counter++);
   const auto input = builder.input(sort, name);
   if(track_event_inputs)
     event_input_nodes.push_back(input);
