@@ -6,9 +6,9 @@ import datetime
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
+import time as clock
 import uuid
 
 from .cex_parser import ArrayValue, Trace, open_cex
@@ -16,6 +16,7 @@ from .source_map import digest, load_map
 from .summary_recovery import SummaryRecovery
 from .yaml21_writer import SequenceWriter, publish_file
 from .yaml_io import dump as dump_witness, load_file as load_yaml_file, yaml_module
+from .process_guard import run_owned
 
 
 def executable(name):
@@ -62,12 +63,16 @@ def read_complete_trace(path, model):
     return trace
 
 
-def replay(model, cex, scratch):
+def replay(model, cex, scratch, *, deadline=None, process_directory=None):
     vcd = scratch / "replay.vcd"
-    result = subprocess.run([executable("btorsim"), "--states", "--vcd", str(vcd),
-                             str(model.path), str(cex)], capture_output=True, text=True)
+    timeout = 900 if deadline is None else deadline - clock.monotonic()
+    result = run_owned([executable("btorsim"), "--states", "--vcd", str(vcd),
+                        str(model.path), str(cex)],
+                       process_directory or scratch / "process", timeout)
+    if result.timed_out:
+        raise TimeoutError("BtorSim replay exceeded the remaining task time")
     if result.returncode:
-        raise ValueError("original-model replay failed: " + (result.stderr or result.stdout)[-4000:])
+        raise ValueError("original-model replay failed: " + (result.tail("stderr") or result.tail("stdout")))
     # BtorSim checks both the claimed bad and all model constraints. It exits
     # nonzero on a violated constraint or an untriggered claimed bad.
     if not vcd.is_file():
@@ -111,7 +116,7 @@ class HeapBudgetExceeded(ValueError):
     """A source violation could not be certified within the heap capacity."""
 
 
-def recover(model_path, map_path, cex_path, output):
+def recover(model_path, map_path, cex_path, output, *, deadline=None, process_directory=None):
     """The only unsafe recovery API: artifacts in, requested YAML file out."""
     mapping, model = load_map(map_path, model_path)
     if mapping.get("witness_counter_format") != "post-counter-1":
@@ -132,7 +137,12 @@ def recover(model_path, map_path, cex_path, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".c2btor-replay-", dir=output.parent) as temporary:
         scratch = Path(temporary)
-        observations = replay(model, cex_path, scratch)
+        replay_options = {}
+        if deadline is not None:
+            replay_options["deadline"] = deadline
+        if process_directory is not None:
+            replay_options["process_directory"] = process_directory
+        observations = replay(model, cex_path, scratch, **replay_options)
         # BtorSim terminates VCD at one empty timestamp after its last frame.
         end = len(backend.frames)
         if observations.get(end) == observations.get(end - 1):

@@ -1,25 +1,27 @@
 # SPDX-License-Identifier: BSD-4-Clause
 # SPDX-FileCopyrightText: 2026 C2BTOR contributors
 
-"""Race the four fixed Carat configurations on one model."""
-from contextlib import ExitStack
+"""Run IC3, bounded WLBMC and IC3-all sequentially, with verified cleanup."""
+import json
 import os
 from pathlib import Path
 import re
-import signal
-import subprocess
 import sys
 import tempfile
 import time
 
+from .process_guard import run_owned
 
-# Workers 0, 1, 2 and 6 from Carat/scripts/portfolio_array.json.
+
+# Each stage has its own maximum wall time. Unknown/timeout/crash continues;
+# a completed unbounded Safe or a witnessed Unsafe stops the sequence.
 CONFIGURATIONS = (
-    ("0_cegar_ic3_ctg", ("-a", "ic3")),
-    ("1_cegar_ic3", ("-a", "ic3", "--ctg_max_lvl", "0")),
-    ("2_cegar_ic3_all", ("-a", "ic3", "--all", "--ctg_max_lvl", "0")),
-    ("6_wlbmc", ("-a", "wlbmc", "-s", "kissat", "-k", "100")),
+    ("ic3", ("-a", "ic3"), 200),
+    ("wlbmc", ("-a", "wlbmc", "-s", "kissat"), 100),
+    ("ic3-all", ("-a", "ic3", "--all", "--ctg_max_lvl", "0"), 600),
 )
+SOLVER_TIME_LIMIT = sum(stage[2] for stage in CONFIGURATIONS)
+WLBMC_MEMORY_BYTES = 12_000_000_000
 
 
 def classify(text, algorithm="ic3", returncode=None):
@@ -30,93 +32,57 @@ def classify(text, algorithm="ic3", returncode=None):
     return "Unknown" if result == "Safe" and algorithm in {"wlbmc", "bmc"} else result
 
 
-def _stop(processes):
-    """Stop and reap our processes, including their process-group children."""
-    # A pending task timeout must not interrupt kill/reap halfway through.
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK,
-                                      {signal.SIGALRM, signal.SIGTERM, signal.SIGINT})
-    try:
-        for process in processes:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        deadline = time.monotonic() + 0.5
-        for process in processes:
-            try:
-                process.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-        for process in processes:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for process in processes:
-            process.wait()
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
-def race(carat, model, directory, deadline):
-    """Keep the first completed decisive result and its standard counterexample.
-
-    BenchExec accounts CPU and memory for the entire task process tree. The
-    deadline is only a wall-time backstop; workers never receive separate
-    900-second CPU allowances.
-    """
-    processes = []
+def run_serial(carat, model, directory, deadline):
+    """Stop at the first valid decisive stage, after all its children are reaped."""
     model, directory = Path(model).resolve(), Path(directory).resolve()
-    with tempfile.TemporaryDirectory(prefix=".carat-", dir=directory) as temporary, ExitStack() as files:
-        pending, failures = {}, []
-        try:
-            for name, options in CONFIGURATIONS:
-                work = Path(temporary) / name
-                work.mkdir()
-                stdout = files.enter_context(tempfile.TemporaryFile(dir=temporary))
-                stderr = files.enter_context(tempfile.TemporaryFile(dir=temporary))
-                process = subprocess.Popen([str(carat), *options, "-w", str(work), str(model)],
-                                           cwd=work, stdout=stdout, stderr=stderr, start_new_session=True)
-                processes.append(process)
-                pending[name] = (process, stdout, stderr, work, options[1])
-            while pending:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("task wall-time limit reached")
-                winners = []
-                for name, (process, stdout, stderr, work, algorithm) in list(pending.items()):
-                    code = process.poll()
-                    if code is None:
-                        continue
-                    del pending[name]
-                    stdout.seek(0)
-                    # Read logs incrementally: even verbose workers cannot
-                    # block on a full PIPE or force an unbounded RAM copy.
-                    verdicts = {line.strip().decode() for line in stdout
-                                if line.strip() in {b"Safe", b"Unsafe", b"Unknown"}}
-                    result = classify("\n".join(verdicts), algorithm, code)
-                    if result in {"Safe", "Unsafe"}:
-                        winners.append((result, name, work))
-                    else:
-                        print(f"Carat {name}: {'crashed' if code else 'Unknown'}", file=sys.stderr)
-                        if code:
-                            failures.append(name)
-                            stderr.seek(0, os.SEEK_END)
-                            stderr.seek(max(0, stderr.tell() - 4000))
-                            print(stderr.read().decode(errors="replace"), file=sys.stderr)
-                if winners:
-                    if len({result for result, _, _ in winners}) != 1:
-                        raise ValueError("Carat workers returned conflicting Safe/Unsafe results")
-                    result, name, work = winners[0]
-                    if result == "Unsafe":
-                        traces = list(work.glob("*.cexb"))
-                        if len(traces) != 1 or not traces[0].stat().st_size:
-                            raise ValueError(f"Carat {name}: Unsafe without exactly one nonempty standard counterexample")
-                        traces[0].rename(directory / "model.cex")
-                    return result, name
-                if pending:
-                    time.sleep(0.02)
-            if len(failures) == len(CONFIGURATIONS):
-                raise ValueError("all Carat workers crashed: " + ", ".join(failures))
-            return "Unknown", None
-        finally:
-            _stop(processes)
+    stages = Path(tempfile.mkdtemp(prefix="solver-stages-", dir=directory))
+    records = []
+
+    def finish(result, stage=None):
+        with (stages / "summary.json").open("x") as stream:
+            json.dump(dict(result=result, deciding_stage=stage, stages=records), stream, indent=2)
+        return result, stage
+
+    for name, options, budget in CONFIGURATIONS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return finish("Unknown")
+        work = stages / name
+        work.mkdir()
+        limit = min(budget, remaining)
+        memory = WLBMC_MEMORY_BYTES if name == "wlbmc" else None
+        process = run_owned([str(carat), *options, "-w", str(work), str(model)],
+                            work / "process", limit, cwd=work, memory_bytes=memory)
+        with process.stdout_path.open("rb") as stream:
+            verdicts = {line.strip().decode() for line in stream
+                        if line.strip() in {b"Safe", b"Unsafe", b"Unknown"}}
+        memory_exceeded = process.memory_exceeded or bool(re.search(
+            r"std::bad_alloc|out of memory|cannot allocate memory|memory allocation .* failed|MemoryError",
+            process.tail("stdout") + process.tail("stderr"), re.I))
+        result = ("Unknown" if process.timed_out or memory_exceeded else
+                  classify("\n".join(verdicts), options[1], process.returncode))
+        reason = ("memory limit" if memory_exceeded else "timeout" if process.timed_out else
+                  "crash" if process.returncode else
+                  "bounded Safe is not a proof" if options[1] == "wlbmc" and "Safe" in verdicts else result)
+        if result == "Unsafe":
+            traces = list(work.glob("*.cexb"))
+            if len(traces) != 1 or not traces[0].stat().st_size:
+                result, reason = "Unknown", "Unsafe without exactly one nonempty counterexample"
+            else:
+                # Keep the stage artifact and do not replace an older trace.
+                os.link(traces[0], directory / "model.cex")
+        record = dict(name=name, options=list(options), limit_s=limit,
+                      returncode=process.returncode, wall_s=process.wall_s,
+                      memory_limit_bytes=memory, memory_exceeded=memory_exceeded,
+                      result=result, reason=reason, cleanup_verified=True,
+                      cleanup_audit=str(process.audit_path))
+        records.append(record)
+        with (work / "stage.json").open("x") as stream:
+            json.dump(record, stream, indent=2)
+        print(f"Carat stage {name}: {reason}; {process.wall_s:.3f}s; "
+              "cleanup verified (0 live processes, 0 zombies)", file=sys.stderr, flush=True)
+        if process.returncode and not process.timed_out:
+            print(process.tail("stderr"), file=sys.stderr)
+        if result in {"Safe", "Unsafe"}:
+            return finish(result, name)
+    return finish("Unknown")

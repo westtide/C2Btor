@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-4-Clause
 # SPDX-FileCopyrightText: 2026 C2BTOR contributors
-"""Single-task C -> BTOR2 -> four Carat configurations -> YAML 2.1 witness."""
+"""C -> BTOR2 -> serial IC3/WLBMC/IC3-all -> YAML 2.1 witness."""
 import argparse
 import json
 from pathlib import Path
@@ -12,7 +12,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from scripts.carat import race
+from scripts.carat import run_serial, SOLVER_TIME_LIMIT
+from scripts.process_guard import run_owned, CleanupError
 from scripts.source_map import Btor2Model, digest, enrich_map
 from scripts.trace_recovery import HeapBudgetExceeded, error_function, executable, recover
 from scripts.correctness import generate_weak
@@ -41,7 +42,7 @@ def work_directory(keep):
             yield Path(directory)
 
 
-def run(args):
+def run(args, reset_timer=None):
     deadline = time.monotonic() + 900
     source, prop, output = (Path(value).resolve() for value in (args.program, args.property, args.witness_output))
     if not source.is_file() or not prop.is_file():
@@ -58,32 +59,32 @@ def run(args):
                    "--malloc-may-fail", "--malloc-fail-null",
                    "--memory", "object", "--array", "array",
                    "--goto-btor2-out", str(model), "--goto-btor2-map-out", str(mapping)]
-        conversion = subprocess.run(command, capture_output=True, text=True,
-                                    timeout=max(0, deadline - time.monotonic()))
-        if (conversion.returncode == 6 and
-                "cannot establish a finite allocation count for fresh identities"
-                in conversion.stdout + conversion.stderr):
-            conversion = subprocess.run(
-                command + ["--goto-btor2-heap-objects", "16"],
-                capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+        conversion = run_owned(command, directory / "conversion-process",
+                               deadline - time.monotonic())
+        if conversion.timed_out:
+            return "UNKNOWN"
+        if conversion.returncode == 6:
+            diagnostic = conversion.stdout_path.read_bytes() + conversion.stderr_path.read_bytes()
+            if b"cannot establish a finite allocation count for fresh identities" in diagnostic:
+                conversion = run_owned(command + ["--goto-btor2-heap-objects", "16"],
+                                       directory / "heap-retry-process", deadline - time.monotonic())
+                if conversion.timed_out:
+                    return "UNKNOWN"
         if conversion.returncode == 5:  # CPROVER_EXIT_VERIFICATION_INCONCLUSIVE
-            print((conversion.stdout + conversion.stderr)[-4000:], file=sys.stderr)
+            print(conversion.tail("stdout") + conversion.tail("stderr"), file=sys.stderr)
             return "UNKNOWN"
         if conversion.returncode < 0:
             raise ValueError(
                 f"C2BTOR converter terminated by signal {-conversion.returncode}: "
-                + (conversion.stderr or conversion.stdout)[-4000:])
+                + (conversion.tail("stderr") or conversion.tail("stdout")))
         if conversion.returncode:
-            combined = conversion.stdout + conversion.stderr
-            # A deliberate "this construct is not modelled" rejection is the tool's
-            # answer, not a failure: report UNKNOWN instead of ERROR so the result
-            # keeps its neutral score.  The backend prints one of these markers.
-            if any(marker in combined for marker in (
-                    "Unsupported ", "conversion aborted",
-                    "Conversion result: UNKNOWN", "no model emitted")):
-                print(combined[-4000:], file=sys.stderr)
+            diagnostic = conversion.stdout_path.read_bytes() + conversion.stderr_path.read_bytes()
+            if any(marker in diagnostic for marker in (
+                    b"Unsupported ", b"conversion aborted",
+                    b"Conversion result: UNKNOWN", b"no model emitted")):
+                print(diagnostic[-4000:].decode(errors="replace"), file=sys.stderr)
                 return "UNKNOWN"
-            raise ValueError("C2BTOR conversion failed: " + (conversion.stderr or conversion.stdout)[-4000:])
+            raise ValueError("C2BTOR conversion failed: " + (conversion.tail("stderr") or conversion.tail("stdout")))
         value = json.loads(mapping.read_text())
         value.update(input_files=[str(source)], source_hashes={str(source): digest(source)},
                      specification=specification)
@@ -93,8 +94,12 @@ def run(args):
         mapping.write_text(json.dumps(value, indent=2) + "\n")
         if len(Btor2Model(model).bads) != 1:
             raise ValueError("Carat requires exactly one merged bad property")
-        # 2. Race four single-core configurations under one BenchExec budget.
-        result, winner = race(executable("carat"), model, directory, deadline)
+        # 2. The modeling phase is separate. Solving, cleanup and witness
+        # delivery share a fresh 900-second window after modeling completes.
+        deadline = time.monotonic() + SOLVER_TIME_LIMIT
+        if reset_timer is not None:
+            reset_timer(SOLVER_TIME_LIMIT)
+        result, winner = run_serial(executable("carat"), model, directory, deadline)
         if result == "Unknown":
             return "UNKNOWN"
         # A bounded model can certify only violations whose source prefix
@@ -105,16 +110,19 @@ def run(args):
             print("bounded heap storage: SAFE over the allocation budget is not a proof",
                   file=sys.stderr)
             return "UNKNOWN"
-        print(f"Carat winner: {winner}", file=sys.stderr)
+        print(f"Carat deciding stage: {winner}", file=sys.stderr)
         # 3. Write the witness for the reported result.
         if result == "Unsafe":
             print("Carat result: Unsafe", file=sys.stderr, flush=True)
             cex = directory / "model.cex"
             try:
-                recover(model, mapping, cex, output)
+                recover(model, mapping, cex, output, deadline=deadline,
+                        process_directory=directory / "replay-process")
             except HeapBudgetExceeded as error:
                 print(str(error), file=sys.stderr)
                 return "UNKNOWN"
+            except (TimeoutError, subprocess.TimeoutExpired):
+                raise
             except Exception as error:
                 raise ValueError("Carat Unsafe; violation witness delivery failed: " + str(error)) from error
             return "FALSE(unreach-call)"
@@ -138,11 +146,12 @@ def main(argv=None):
     old_alarm = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, 900)
     try:
-        result = run(parser().parse_args(argv))
+        result = run(parser().parse_args(argv),
+                     reset_timer=lambda seconds: signal.setitimer(signal.ITIMER_REAL, seconds))
     except (KeyboardInterrupt, TimeoutError, subprocess.TimeoutExpired) as error:
         print("C2BTOR interrupted or timed out: " + str(error), file=sys.stderr)
         result = "UNKNOWN"
-    except (ValueError, OSError, KeyError, ImportError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, KeyError, ImportError, subprocess.SubprocessError, CleanupError) as error:
         print("c2btor-verify: " + str(error), file=sys.stderr, flush=True)
         print("Verification result: ERROR", flush=True)
         return 1
