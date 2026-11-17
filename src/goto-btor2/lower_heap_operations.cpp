@@ -15,14 +15,33 @@
 void lower_heap_operations(goto_modelt &model)
 {
   lower_recursive_calls(model);
+  const auto is_builtin = [](const goto_programt &program) {
+    return !program.empty() &&
+           id2string(program.instructions.front().source_location().get_file())
+               .find("<builtin-library-") == 0;
+  };
+  const auto malloc_function = model.goto_functions.function_map.find("malloc");
+  const bool fresh_malloc =
+    malloc_function != model.goto_functions.function_map.end() &&
+    is_builtin(malloc_function->second.body);
   // Unlike nullary nondet_X(), nondet_memory has a memory side effect and no
   // return value. Snapshot both arguments and write independent arbitrary
   // bytes, preserving enum object representations, padding and aliases.
   for(auto &entry : model.goto_functions.function_map)
   {
     auto &program = entry.second.body;
+    const bool disjoint_realloc =
+      fresh_malloc && entry.first == "realloc" && is_builtin(program);
     for(auto it = program.instructions.begin(); it != program.instructions.end(); ++it)
     {
+      if(disjoint_realloc && it->is_other() &&
+         it->get_other().get_statement() == ID_array_copy)
+      {
+        // The library allocates the replacement before copying or freeing the
+        // old object. These bytes cannot overlap on a defined execution.
+        it->code_nonconst().set("c2btor_disjoint_copy", true);
+        continue;
+      }
       if(!it->is_function_call() || it->call_function().id() != ID_symbol ||
          to_symbol_expr(it->call_function()).get_identifier() != "__VERIFIER_nondet_memory")
         continue;

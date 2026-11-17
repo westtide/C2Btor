@@ -218,15 +218,19 @@ void lower_array_operations(
             src,
             typecast_exprt::conditional_cast(source, byte_pointer_type),
             location));
-        // Its address is used only by the two private byte-copy loops below.
-        // Mark the type before DECL so the lifetime analysis can prove reuse
-        // without treating this generated runtime array as a user VLA.
-        array_typet snapshot_type(unsigned_char_type(), size);
-        snapshot_type.set("C_c2btor_copy_snapshot", true);
-        const auto snapshot = auxiliary(snapshot_type, "copy_snapshot");
-        loop(index_exprt(snapshot, index), element(source_object, src), true);
-        loop(element(destination_object, dst), index_exprt(snapshot, index), true);
-        emit(goto_programt::make_dead(snapshot, location));
+        if(operation == ID_array_copy && code.get_bool("c2btor_disjoint_copy"))
+          loop(
+            element(destination_object, dst), element(source_object, src), true);
+        else
+        {
+          // A private snapshot preserves the pre-copy bytes when ranges overlap.
+          array_typet snapshot_type(unsigned_char_type(), size);
+          snapshot_type.set("C_c2btor_copy_snapshot", true);
+          const auto snapshot = auxiliary(snapshot_type, "copy_snapshot");
+          loop(index_exprt(snapshot, index), element(source_object, src), true);
+          loop(element(destination_object, dst), index_exprt(snapshot, index), true);
+          emit(goto_programt::make_dead(snapshot, location));
+        }
         emit(goto_programt::make_dead(src, location));
       }
       for(const auto &symbol : {index, dst, size})

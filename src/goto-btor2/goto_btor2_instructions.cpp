@@ -26,6 +26,7 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 /// - 其他: 仅生成 PC 递增（fall-through）
 
 #include "goto_btor2_converter.h"
+#include "goto_btor2.h"
 #include "btor2_type_utils.h"
 
 #include "btor2_builder.h"
@@ -251,6 +252,21 @@ void goto_to_btor2_convertert::process_instructions()
           "Unsupported memory operation at location " + std::to_string(loc) +
           ": " + id2string(instr.get_other().get_statement()) + " (" +
           instr.source_location().as_string() + ")");
+        add_pc_fallthrough(loc, at_loc);
+        break;
+      }
+      if(instr.get_other().get_statement() == "c2btor_printf_with_observed_io")
+      {
+        conversion_error(
+          "Unsupported printf: reachable code may observe I/O state or errno");
+        break;
+      }
+      if(
+        instr.get_other().get_statement() == ID_printf &&
+        instr.get_other().get_bool("c2btor_printf_state_unobserved") &&
+        !instr.get_other().operands().empty() &&
+        printf_format_has_no_writes(instr.get_other().operands().front()))
+      {
         add_pc_fallthrough(loc, at_loc);
         break;
       }

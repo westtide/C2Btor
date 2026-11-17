@@ -66,6 +66,8 @@ add_library(goto-btor2
   simplify_callback_targets.cpp
   simplify_callback_targets.h
   lower_recursive_calls.cpp
+  setjmp_model.cpp
+  setjmp_model.h
   lower_recursive_calls.h
   lower_float_operations.cpp
   lower_float_operations.h

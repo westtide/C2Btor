@@ -122,6 +122,19 @@ void heap_modelt::plan_capacity(const goto_programt &program)
     if(unroll_malloc_counted_loops(sizing_program, ns, quiet))
       slots = finite_slots(sizing_program);
   }
+  // An explicit --goto-btor2-heap-objects budget is a user-supplied capacity.
+  // When inference cannot bound the allocating cycles, fall back to that budget
+  // instead of rejecting the task. This mirrors ESBMC's bounded heap with
+  // unwinding assertions: the model is only exact while the program allocates
+  // at most `budget` objects, so the caller must treat the model as an
+  // under-approximation unless an allocation-overflow obligation is checked
+  // (see storage_slots_policy == "explicit-budget").
+  bool explicit_budget_fallback = false;
+  if(!slots && budget)
+  {
+    slots = budget;
+    explicit_budget_fallback = true;
+  }
   if(!slots || (budget && *slots > budget))
   {
     failed = true;
@@ -180,7 +193,8 @@ void heap_modelt::plan_capacity(const goto_programt &program)
   offset_bits = wide_offsets ? pointer_bits : pointer_bits - object_bits;
   pointer_value_bits = object_bits + offset_bits;
   budget = storage_slots;
-  storage_slots_policy = "cfg-path-bound";
+  storage_slots_policy =
+    explicit_budget_fallback ? "explicit-budget" : "cfg-path-bound";
   const bool has_symbolic_size = std::any_of(
     capacity_bounds.allocation_sizes.begin(),
     capacity_bounds.allocation_sizes.end(),
@@ -458,6 +472,14 @@ void heap_modelt::create_states()
   }
   fresh =
     state(tag_sort, "__next_heap_object", b.constd(tag_sort, first_heap_tag));
+  if(storage_slots_policy == "explicit-budget")
+  {
+    // The latch is a replay observation. It survives counter wraparound and
+    // dependency pruning without adding a source property or a constraint.
+    allocation_overflow =
+      state(bool_sort, "__heap_allocation_overflow", b.zero(bool_sort));
+    b.output(allocation_overflow);
+  }
   path_guard = b.one(bool_sort);
   initial_path_guard = path_guard;
   initializing = true;
@@ -802,6 +824,16 @@ btor2_nid_t heap_modelt::allocate(
   const exprt *alloc_size_expr)
 {
   const auto identity = update(fresh).local;
+  if(allocation_overflow != 0)
+  {
+    auto &overflow = update(allocation_overflow).local;
+    const auto outside = b.ugte(
+      bool_sort,
+      identity,
+      b.constd(tag_sort, mp_integer(first_heap_tag) + storage_slots));
+    overflow =
+      b.lor(bool_sort, overflow, b.land(bool_sort, path_guard, outside));
+  }
   if(!instruction_allocation_tags.empty())
     instruction_identity_tags[identity] = instruction_allocation_tags;
   json_objectt site;
@@ -985,6 +1017,9 @@ json_objectt heap_modelt::metadata() const
   result["allocation_storage_slots"] =
     json_numbert(std::to_string(storage_slots));
   result["allocation_storage_policy"] = json_stringt(storage_slots_policy);
+  if(allocation_overflow != 0)
+    result["allocation_overflow_state"] =
+      json_numbert(std::to_string(allocation_overflow));
   if(array_encoding.symbolic_heap)
   {
     json_objectt symbolic;

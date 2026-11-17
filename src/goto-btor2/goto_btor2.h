@@ -51,6 +51,11 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 #include "scalar_projection.h"
 #include "optimization_options.h"
 
+/// Elide formatted logging when its return value and I/O effects are unobserved.
+void lower_ignored_printf_calls(goto_modelt &);
+
+bool printf_format_has_no_writes(const exprt &);
+
 /// 将 goto 模型转换为 BTOR2 格式
 ///
 /// 这是主要的转换入口点。它将完整的 goto 模型（包含多个函数）

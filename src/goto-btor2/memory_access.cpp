@@ -378,9 +378,11 @@ void memory_accesst::collect(const goto_programt &program)
           symbol.type.get_bool("C_c2btor_copy_snapshot");
         entry.second.reuse_certified =
           ((size && *size >= 0) || heap.supports_runtime_object_reset()) &&
-          automatic_object_reuse_is_safe(
-            program, ns, entry.first, memory_objects, internal_snapshot,
-            &observations);
+          (automatic_object_reuse_is_safe(
+             program, ns, entry.first, memory_objects, internal_snapshot,
+             &observations) ||
+           automatic_object_is_overwritten_before_use(
+             program, ns, entry.first, observations));
       }
   }
   heap.plan_capacity(program);

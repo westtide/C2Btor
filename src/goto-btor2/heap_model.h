@@ -140,6 +140,7 @@ private:
   std::map<btor2_nid_t, btor2_nid_t> packed_indices;
   unsigned budget, storage_slots, first_heap_tag = 0;
   std::string storage_slots_policy = "allocation-budget";
+  btor2_nid_t allocation_overflow = 0;
   unsigned current_pc = 0;
   btor2_nid_t current_guard = 0;
   bool initializing = false;

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 
 from scripts.carat import race
 from scripts.source_map import Btor2Model, digest, enrich_map
-from scripts.trace_recovery import error_function, executable, recover
+from scripts.trace_recovery import HeapBudgetExceeded, error_function, executable, recover
 from scripts.correctness import generate_weak
 from scripts.yaml21_writer import publish_file
 
@@ -53,15 +53,36 @@ def run(args):
     with work_directory(args.keep_intermediates) as directory:
         model, mapping = directory / "model.btor2", directory / "model.map.json"
         # 1. Convert C to the model and its source map.
-        conversion = subprocess.run([executable("c2btor"), str(source), "--goto-btor2", "--inline",
-                    "--32" if args.data_model == "ILP32" else "--64", "--goto-btor2-merge-bads",
-                    "--memory", "object", "--array", "array",
-                    "--goto-btor2-out", str(model), "--goto-btor2-map-out", str(mapping)],
-                    capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+        command = [executable("c2btor"), str(source), "--goto-btor2", "--inline",
+                   "--32" if args.data_model == "ILP32" else "--64", "--goto-btor2-merge-bads",
+                   "--malloc-may-fail", "--malloc-fail-null",
+                   "--memory", "object", "--array", "array",
+                   "--goto-btor2-out", str(model), "--goto-btor2-map-out", str(mapping)]
+        conversion = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=max(0, deadline - time.monotonic()))
+        if (conversion.returncode == 6 and
+                "cannot establish a finite allocation count for fresh identities"
+                in conversion.stdout + conversion.stderr):
+            conversion = subprocess.run(
+                command + ["--goto-btor2-heap-objects", "16"],
+                capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
         if conversion.returncode == 5:  # CPROVER_EXIT_VERIFICATION_INCONCLUSIVE
             print((conversion.stdout + conversion.stderr)[-4000:], file=sys.stderr)
             return "UNKNOWN"
+        if conversion.returncode < 0:
+            raise ValueError(
+                f"C2BTOR converter terminated by signal {-conversion.returncode}: "
+                + (conversion.stderr or conversion.stdout)[-4000:])
         if conversion.returncode:
+            combined = conversion.stdout + conversion.stderr
+            # A deliberate "this construct is not modelled" rejection is the tool's
+            # answer, not a failure: report UNKNOWN instead of ERROR so the result
+            # keeps its neutral score.  The backend prints one of these markers.
+            if any(marker in combined for marker in (
+                    "Unsupported ", "conversion aborted",
+                    "Conversion result: UNKNOWN", "no model emitted")):
+                print(combined[-4000:], file=sys.stderr)
+                return "UNKNOWN"
             raise ValueError("C2BTOR conversion failed: " + (conversion.stderr or conversion.stdout)[-4000:])
         value = json.loads(mapping.read_text())
         value.update(input_files=[str(source)], source_hashes={str(source): digest(source)},
@@ -76,6 +97,14 @@ def run(args):
         result, winner = race(executable("carat"), model, directory, deadline)
         if result == "Unknown":
             return "UNKNOWN"
+        # A bounded model can certify only violations whose source prefix
+        # stays within the budget. The witness replay checks that prefix.
+        heap = value.get("memory", {})
+        bounded_heap = heap.get("allocation_storage_policy") == "explicit-budget"
+        if result == "Safe" and bounded_heap:
+            print("bounded heap storage: SAFE over the allocation budget is not a proof",
+                  file=sys.stderr)
+            return "UNKNOWN"
         print(f"Carat winner: {winner}", file=sys.stderr)
         # 3. Write the witness for the reported result.
         if result == "Unsafe":
@@ -83,6 +112,9 @@ def run(args):
             cex = directory / "model.cex"
             try:
                 recover(model, mapping, cex, output)
+            except HeapBudgetExceeded as error:
+                print(str(error), file=sys.stderr)
+                return "UNKNOWN"
             except Exception as error:
                 raise ValueError("Carat Unsafe; violation witness delivery failed: " + str(error)) from error
             return "FALSE(unreach-call)"

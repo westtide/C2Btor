@@ -47,6 +47,7 @@ class optionst;
   OPT_CONFIG_PLATFORM \
   OPT_CONFIG_BACKEND \
   OPT_CONFIG_LIBRARY \
+  "(malloc-may-fail)(malloc-fail-null)" \
   OPT_GOTO_CHECK \
   OPT_XML_INTERFACE \
   OPT_JSON_INTERFACE \

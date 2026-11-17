@@ -4,11 +4,211 @@
 #include <util/arith_tools.h>
 #include <util/c_types.h>
 #include <util/config.h>
+#include <util/expr_util.h>
+#include <util/pointer_expr.h>
 #include <util/string_constant.h>
 
+#include <goto-programs/compute_called_functions.h>
+#include <goto-programs/system_library_symbols.h>
+
+#include "goto_btor2.h"
 #include "goto_btor2_converter.h"
 
 #include <algorithm>
+#include <iterator>
+#include <optional>
+#include <set>
+#include <string_view>
+
+namespace
+{
+bool observes_printf_state(const goto_modelt &model)
+{
+  static const std::set<irep_idt> state_symbols{
+    "errno", "__CPROVER_errno", "stdout", "__stdoutp", "_IO_2_1_stdout_"};
+  static const std::set<irep_idt> accessors{
+    "__error",
+    "__errno_location",
+    "__errno",
+    "___errno",
+    "_errno",
+    "__acrt_iob_func",
+    "__iob_func",
+    "open_memstream",
+    "fmemopen",
+    "lseek",
+    "dup2",
+    "dprintf",
+    "vdprintf"};
+  const system_library_symbolst library;
+  const auto references_state = [](const exprt &expr)
+  {
+    return has_subexpr(
+      expr,
+      [](const exprt &part)
+      {
+        return part.id() == ID_symbol &&
+               state_symbols.count(to_symbol_expr(part).get_identifier()) != 0;
+      });
+  };
+
+  for(const auto &name : compute_called_functions(model))
+  {
+    if(accessors.count(name) != 0)
+      return true;
+    const auto symbol = model.symbol_table.symbols.find(name);
+    // Plain logging is allowed. Other standard I/O calls can inspect stream
+    // state through a handle or descriptor, including when no stdout symbol
+    // appears at the call site.
+    if(
+      symbol != model.symbol_table.symbols.end() && name != ID_printf &&
+      name != "puts" && name != "putchar" && name != "__printf_chk")
+    {
+      std::set<std::string> headers;
+      library.is_symbol_internal_symbol(symbol->second, headers);
+      if(
+        headers.count("errno.h") || headers.count("stdio.h") ||
+        headers.count("unistd.h") || headers.count("fcntl.h") ||
+        headers.count("sys/stat.h") || headers.count("fenv.h"))
+        return true;
+    }
+    const auto function = model.goto_functions.function_map.find(name);
+    if(function == model.goto_functions.function_map.end())
+      continue;
+    for(const auto &ins : function->second.body.instructions)
+    {
+      if(
+        ins.is_function_call() && ins.call_lhs().is_not_nil() &&
+        ins.call_function().id() == ID_symbol)
+      {
+        const auto &callee =
+          to_symbol_expr(ins.call_function()).get_identifier();
+        if(callee == "puts" || callee == "putchar")
+          return true;
+      }
+      // Runtime initialization precedes calls in main. Its destination is
+      // harmless here, but an initializer may save an alias to stream state.
+      if(name == "__CPROVER_initialize" && ins.is_assign())
+      {
+        if(references_state(ins.assign_rhs()))
+          return true;
+        continue;
+      }
+      bool referenced = false;
+      ins.apply([&](const exprt &expr)
+                { referenced = referenced || references_state(expr); });
+      if(referenced)
+        return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+bool printf_format_has_no_writes(const exprt &argument)
+{
+  exprt format = argument;
+  while(format.id() == ID_typecast)
+    format = to_typecast_expr(format).op();
+  if(format.id() == ID_address_of)
+    format = to_address_of_expr(format).object();
+  if(format.id() == ID_index && to_index_expr(format).index().is_zero())
+    format = to_index_expr(format).array();
+  if(format.id() != ID_string_constant)
+    return false;
+
+  const std::string &text = id2string(format.get(ID_value));
+  const std::string_view prefix = "0123456789.$#-+ 'I*hljztLqZ";
+  const std::string_view conversions = "diouxXfFeEgGaAcspm%";
+  for(std::size_t i = 0; i < text.size() && text[i] != '\0'; ++i)
+  {
+    if(text[i] != '%')
+      continue;
+    do
+      ++i;
+    while(i < text.size() && prefix.find(text[i]) != std::string_view::npos);
+    if(i == text.size() || conversions.find(text[i]) == std::string_view::npos)
+      return false;
+  }
+  return true;
+}
+
+void lower_ignored_printf_calls(goto_modelt &model)
+{
+  const auto &functions = model.goto_functions.function_map;
+  std::optional<bool> output_unobserved;
+  const auto can_elide_output = [&]()
+  {
+    if(!output_unobserved.has_value())
+      output_unobserved = !observes_printf_state(model);
+    return *output_unobserved;
+  };
+  for(auto &entry : model.goto_functions.function_map)
+  {
+    auto &instructions = entry.second.body.instructions;
+    for(auto it = instructions.begin(); it != instructions.end(); ++it)
+    {
+      auto &ins = *it;
+      if(ins.is_other() && ins.get_other().get_statement() == ID_printf)
+      {
+        if(can_elide_output())
+          ins.code_nonconst().set("c2btor_printf_state_unobserved", true);
+        else
+          ins.code_nonconst().set(
+            ID_statement, "c2btor_printf_with_observed_io");
+        continue;
+      }
+      if(!ins.is_function_call() || ins.call_function().id() != ID_symbol)
+        continue;
+      const auto &name = to_symbol_expr(ins.call_function()).get_identifier();
+      if(name != ID_printf && name != "__printf_chk")
+        continue;
+      const auto callee = functions.find(name);
+      if(
+        callee != functions.end() && callee->second.body_available() &&
+        id2string(
+          callee->second.body.instructions.front().source_location().get_file())
+            .find("<builtin-library-") != 0)
+        continue;
+      const std::size_t format_index = name == ID_printf ? 0 : 1;
+      const bool effects_unobserved = can_elide_output();
+      bool ignored_output_only = false;
+      if(
+        effects_unobserved && ins.call_lhs().is_nil() &&
+        ins.call_arguments().size() > format_index)
+      {
+        auto format = ins.call_arguments()[format_index];
+        while(format.id() == ID_typecast)
+          format = to_typecast_expr(format).op();
+        // CIL often puts the literal in a temporary just before the call.
+        // With no alternate incoming edge, the assignment is the only way in.
+        if(
+          format.id() == ID_symbol && it != instructions.begin() &&
+          !ins.is_target())
+        {
+          const auto &previous = *std::prev(it);
+          if(previous.is_assign() && previous.assign_lhs() == format)
+            format = previous.assign_rhs();
+        }
+        ignored_output_only = printf_format_has_no_writes(format);
+      }
+      if(ignored_output_only)
+        ins.turn_into_skip();
+      else
+      {
+        auto replacement = goto_programt::make_other(
+          codet(
+            effects_unobserved ? "c2btor_unsupported_printf"
+                               : "c2btor_printf_with_observed_io"),
+          ins.source_location());
+        replacement.labels = ins.labels;
+        ins = std::move(replacement);
+      }
+    }
+  }
+  if(output_unobserved.has_value())
+    model.goto_functions.update();
+}
 
 bool goto_to_btor2_convertert::process_sprintf_hex(
   unsigned loc,

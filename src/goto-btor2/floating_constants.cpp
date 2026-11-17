@@ -464,8 +464,13 @@ propagate_floating_constants(goto_programt &program, const namespacet &ns)
       }
       return false;
     };
+    // An OTHER "expression" statement only evaluates a side-effect-free
+    // expression (CBMC emits one for constructs such as "(void)*str"); the
+    // dataflow clears its facts at that point, so it stays sound to continue.
+    const bool unsupported_other =
+      ins.is_other() && ins.get_other().get_statement() != ID_expression;
     if(
-      ins.is_other() || has_subexpr(ins.code(), changes_identity) ||
+      unsupported_other || has_subexpr(ins.code(), changes_identity) ||
       (ins.has_condition() && has_subexpr(ins.condition(), changes_identity)))
       return report;
     has_float |= has_subexpr(

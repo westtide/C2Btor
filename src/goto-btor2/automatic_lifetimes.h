@@ -14,6 +14,9 @@
 
 #include <goto-programs/cfg.h>
 
+#include <cstdlib>
+#include <iostream>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -81,6 +84,167 @@ automatic_lifetime_observations(
     }
   } while(needed.size() != previous);
   return observed;
+}
+
+/// A second, independent certificate for a recurrent automatic object whose
+/// storage is reused across activations: the object's address never escapes and
+/// every observation of it is dominated by an assignment. To read a stale value
+/// a path would have to reach an observation without executing the assignment,
+/// which the must-definition analysis below rules out, so reuse is sound no
+/// matter what unrelated pointers do. This covers the common inlining pattern
+/// `int len = 0;` inside a loop body, where the general alias certificate gives
+/// up on unrelated pointer provenance.
+inline bool automatic_object_is_overwritten_before_use(
+  const goto_programt &program,
+  const namespacet &ns,
+  const irep_idt &owner,
+  const std::set<const goto_programt::instructiont *> &observations)
+{
+  if(program.instructions.empty())
+    return false;
+  // 1) The address of the object itself must never escape: no alias can then
+  //    observe the storage. `&p->field` takes the address of memory that `p`
+  //    points to, not of the pointer variable `p`, so only an address-of chain
+  //    that bottoms out in `owner` itself counts.
+  std::function<bool(const exprt &)> exposes_address =
+    [&](const exprt &expr) -> bool
+  {
+    // `va_start(ap, last)` takes the address of its last named parameter only
+    // to locate the first variadic argument; the value of `last` is never read
+    // through it. Treating that single use as harmless is exact and it is what
+    // makes inlined printf-like bodies reusable.
+    if(
+      expr.id() == ID_side_effect &&
+      expr.get(ID_statement) == "va_start")
+      return false;
+    if(expr.id() == ID_address_of)
+    {
+      exprt object = to_address_of_expr(expr).object();
+      while(
+        object.id() == ID_member || object.id() == ID_index ||
+        object.id() == ID_typecast)
+      {
+        object = object.id() == ID_typecast
+                   ? to_typecast_expr(object).op()
+                   : object.operands().front();
+      }
+      if(
+        object.id() == ID_symbol &&
+        to_symbol_expr(object).get_identifier() == owner)
+        return true;
+    }
+    for(const auto &operand : expr.operands())
+      if(exposes_address(operand))
+        return true;
+    return false;
+  };
+  for(const auto &instruction : program.instructions)
+  {
+    if(exposes_address(instruction.code()))
+      return false;
+    if(instruction.has_condition() && exposes_address(instruction.condition()))
+      return false;
+  }
+
+  struct payloadt
+  {
+  };
+  cfg_baset<payloadt> cfg;
+  cfg(program);
+  const auto entry = cfg.get_node_index(program.instructions.begin());
+
+  // 2) Must-definition: DECL kills, assignment to the object defines, joins
+  //    take the conjunction. Initialised optimistically so that cycles
+  //    stabilise, with the function entry undefined.
+  std::vector<char> in(cfg.size(), 1), out(cfg.size(), 1);
+  in[entry] = false;
+  out[entry] = false;
+  bool changed = true;
+  while(changed)
+  {
+    changed = false;
+    for(std::size_t node = 0; node < cfg.size(); ++node)
+    {
+      bool value;
+      if(node == entry)
+        value = false;
+      else if(cfg[node].in.empty())
+        value = true; // unreachable
+      else
+      {
+        value = true;
+        for(const auto &predecessor : cfg[node].in)
+          value = value && (out[predecessor.first] != 0);
+      }
+      const auto &pc = *cfg[node].PC;
+      const bool kills = pc.is_decl() &&
+        pc.decl_symbol().get_identifier() == owner;
+      const bool defines =
+        pc.is_assign() && pc.assign_lhs().id() == ID_symbol &&
+        to_symbol_expr(pc.assign_lhs()).get_identifier() == owner;
+      const bool next = kills ? false : (value || defines);
+      if((in[node] != 0) != value || (out[node] != 0) != next)
+      {
+        in[node] = value ? 1 : 0;
+        out[node] = next ? 1 : 0;
+        changed = true;
+      }
+    }
+  }
+
+  // A store does not read the value of the destination object, but evaluating
+  // its address can read other values, as in *p = v and a[i] = v.
+  const auto reads_lvalue_address =
+    [&](const auto &self, const exprt &lhs) -> bool
+  {
+    if(lhs.id() == ID_symbol)
+      return false;
+    if(lhs.id() == ID_member)
+      return self(self, to_member_expr(lhs).compound());
+    if(lhs.id() == ID_index)
+    {
+      const auto &index = to_index_expr(lhs);
+      return has_symbol_expr(index.index(), owner, true) ||
+             (index.array().type().id() == ID_pointer
+                ? has_symbol_expr(index.array(), owner, true)
+                : self(self, index.array()));
+    }
+    if(lhs.id() == ID_typecast)
+      return self(self, to_typecast_expr(lhs).op());
+    return has_symbol_expr(lhs, owner, true);
+  };
+
+  // 3) Every read of the object must already be defined on all paths.
+  bool specific = false;
+  for(auto pc = program.instructions.begin(); pc != program.instructions.end(); ++pc)
+  {
+    if(
+      (pc->is_decl() && pc->decl_symbol().get_identifier() == owner) ||
+      (pc->is_dead() && pc->dead_symbol().get_identifier() == owner))
+      continue;
+    bool reads_owner = pc->is_assign()
+                         ? (has_symbol_expr(pc->assign_rhs(), owner, true) ||
+                            reads_lvalue_address(
+                              reads_lvalue_address, pc->assign_lhs()))
+                         : has_symbol_expr(pc->code(), owner, true);
+
+    if(pc->has_condition())
+      reads_owner |= has_symbol_expr(pc->condition(), owner, true);
+    if(!reads_owner)
+      continue;
+    specific = true;
+    if(in[cfg.get_node_index(pc)] == 0)
+    {
+      if(std::getenv("C2BTOR_DEBUG_LIFETIME") != nullptr)
+        std::cerr << "must-def failed for " << id2string(owner) << " at line "
+                  << pc->source_location().get_line() << "\n";
+      return false;
+    }
+  }
+  if(std::getenv("C2BTOR_DEBUG_LIFETIME") != nullptr)
+    std::cerr << "must-def " << (specific ? "certified " : "no observations ")
+              << id2string(owner) << "\n";
+  return specific;
 }
 
 /// A deliberately small, sufficient certificate for reusing physical storage.

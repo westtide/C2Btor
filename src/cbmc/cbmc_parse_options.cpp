@@ -73,6 +73,7 @@ Author: Daniel Kroening, kroening@kroening.com
 #include <goto-btor2/simplify_callback_targets.h>
 #include <goto-btor2/lower_array_operations.h>
 #include <goto-btor2/lower_heap_operations.h>
+#include <goto-btor2/setjmp_model.h>
 #include <goto-btor2/lower_float_operations.h>
 #include <xmllang/graphml.h>
 
@@ -315,7 +316,7 @@ void cbmc_parse_optionst::get_command_line_options(optionst &options)
   if(cmdline.isset("goto-btor2"))
   {
     // Property instrumentation must not change allocation data semantics.
-    // BTOR2 allocations never fail; there is no CLI override.
+    // Keep the converter default. Explicit allocation flags are applied below.
     config.ansi_c.malloc_may_fail = false;
     config.ansi_c.malloc_failure_mode =
       configt::ansi_ct::malloc_failure_modet::malloc_failure_mode_none;
@@ -1722,37 +1723,21 @@ bool cbmc_parse_optionst::process_goto_program(
   if(::process_goto_program(goto_model, options, log))
     return true;
 
+  // setjmp/longjmp: the CBMC library only implements them as "requires
+  // instrumentation" (assert(false) + assume(false)), which is not a source
+  // semantics. Replace the calls with markers before inlining erases them, and
+  // lower the markers into explicit control flow once the call graph is
+  // flattened (see goto-btor2/setjmp_model.cpp). A task that defines its own
+  // implementation keeps its ordinary semantics.
+  bool modelled_nonlocal_jumps = false;
   if(options.get_bool_option("goto-btor2"))
   {
-    // The CBMC library implements these calls using a zero return and a
-    // "requires instrumentation" assertion followed by assume(false). They
-    // cannot be used as source semantics, especially when library assertions
-    // are disabled. Detect them before inlining erases the calls and before
-    // opening either requested output file. Follow CBMC's entry-point call
-    // graph so unused helpers do not make an otherwise supported task unknown.
-    const auto called = compute_called_functions(goto_model);
-    const std::set<irep_idt> nonlocal{
-      "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp",
-      "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
-      "__builtin_setjmp", "__builtin_longjmp", "__builtin_sigsetjmp",
-      "__builtin_update_setjmp_buf", "_setjmpex"};
-    for(const auto &name : nonlocal)
-    {
-      if(!called.count(name))
-        continue;
-      const auto function = goto_model.goto_functions.function_map.find(name);
-      if(function != goto_model.goto_functions.function_map.end() &&
-         function->second.body_available() &&
-         id2string(function->second.body.instructions.front().source_location().get_file())
-           .find("<builtin-library-") != 0)
-        continue; // An actual task-defined body keeps its ordinary semantics.
-      log.status() << "Unsupported nonlocal jump operation: " << name
-                   << "; setjmp/longjmp semantics are not modeled" << messaget::eom;
-      log.result() << "Conversion result: UNKNOWN" << messaget::eom;
-      if(inconclusive)
-        *inconclusive = true;
-      return true;
-    }
+    lower_ignored_printf_calls(goto_model);
+    modelled_nonlocal_jumps = instrument_nonlocal_jumps(goto_model);
+    if(modelled_nonlocal_jumps)
+      log.status() << "Modelling non-local jumps (setjmp/longjmp) as explicit "
+                      "control flow"
+                   << messaget::eom;
   }
 
   if(options.get_bool_option("goto-btor2"))
@@ -1793,6 +1778,19 @@ bool cbmc_parse_optionst::process_goto_program(
     log.status() << "Performing function call inlining (from main)"
                  << messaget::eom;
     goto_function_inline(goto_model, ID_main, log.get_message_handler());
+  }
+
+  if(modelled_nonlocal_jumps && !lower_nonlocal_jumps(goto_model))
+  {
+    // 同一缓冲区有多个 setjmp 站点，或落地帧不在同一份扁平化函数体内：
+    // 精确建模需要显式栈，宁可 UNKNOWN 也不给近似答案。
+    log.status() << "Unsupported nonlocal jump shape; setjmp/longjmp semantics "
+                    "are not modeled"
+                 << messaget::eom;
+    log.result() << "Conversion result: UNKNOWN" << messaget::eom;
+    if(inconclusive)
+      *inconclusive = true;
+    return true;
   }
 
   // ignore default/user-specified initialization
@@ -1910,7 +1908,8 @@ void cbmc_parse_optionst::help()
     " {y--array} {ubv|array|mixed} \t storage representation (default: array; use bv for pure bitvectors or mixed for per-object selection)\n"
     " {y--array-mixed-threshold-bits} {uN} \t Mixed threshold (default: 2048 bits; requires --array mixed and object memory)\n"
     " {y--memory-object-max-bytes} {uN} \t per-object storage limit (default: automatic; omit to infer; insufficient limits reject conversion)\n"
-    " {y--goto-btor2-heap-objects} {uK} \t allocation slots (default: 0 / infer; insufficient limits reject conversion)\n"
+    " {y--goto-btor2-heap-objects} {uK} \t allocation cap and bounded fallback (default: 0 / infer)\n"
+    " {y--malloc-may-fail} \t enable allocation failure; use --malloc-fail-null to return null\n"
     " {y--goto-btor2-initialization} {ustrict|nondet} \t compatibility no-op (default: strict); both retain stable arbitrary initial bytes\n"
     " {y--goto-btor2-symbolic-heap} \t allocation expressions and size snapshots (default: on with object memory; off: --goto-btor2-no-symbolic-heap)\n"
     " {y--goto-btor2-symbolic-heap-arrays} \t symbolic-capacity object Arrays (default: on for object + array|mixed; off: --goto-btor2-no-symbolic-heap-arrays)\n"
