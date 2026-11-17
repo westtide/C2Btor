@@ -634,8 +634,12 @@ bvt float_utilst::fma(
 bvt float_utilst::div(const bvt &src1, const bvt &src2)
 {
   // unpack
-  const unbiased_floatt unpacked1=unpack(src1);
-  const unbiased_floatt unpacked2=unpack(src2);
+  auto unpacked1 = unpack(src1);
+  auto unpacked2 = unpack(src2);
+  // A subnormal numerator must be normalized before significand division;
+  // otherwise the finite quotient may lose precision before normalization.
+  normalization_shift(unpacked1.fraction, unpacked1.exponent);
+  normalization_shift(unpacked2.fraction, unpacked2.exponent);
 
   std::size_t div_width=unpacked1.fraction.size()*2+1;
 
@@ -1315,12 +1319,12 @@ void float_utilst::round_exponent(unbiased_floatt &result)
 #if 1
     // Directed rounding modes round overflow to the maximum normal
     // depending on the particular mode and the sign
-    literalt overflow_to_inf=
-      prop.lor(rounding_mode_bits.round_to_even,
-      prop.lor(prop.land(rounding_mode_bits.round_to_plus_inf,
-                         !result.sign),
-               prop.land(rounding_mode_bits.round_to_minus_inf,
-                         result.sign)));
+    literalt overflow_to_inf = prop.lor(
+      prop.lor(
+        rounding_mode_bits.round_to_even, rounding_mode_bits.round_to_away),
+      prop.lor(
+        prop.land(rounding_mode_bits.round_to_plus_inf, !result.sign),
+        prop.land(rounding_mode_bits.round_to_minus_inf, result.sign)));
 
     literalt set_to_max=
       prop.land(exponent_too_large, !overflow_to_inf);

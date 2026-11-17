@@ -433,6 +433,7 @@ private:
   btor2_nid_t convert_extractbits(const extractbits_exprt &expr);
 
   btor2_nid_t convert_byte_extract(const exprt &expr);
+  btor2_nid_t convert_byte_update(const exprt &expr);
 
   btor2_nid_t convert_bswap(const bswap_exprt &expr);
 

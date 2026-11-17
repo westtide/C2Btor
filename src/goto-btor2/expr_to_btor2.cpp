@@ -163,6 +163,11 @@ bool expr_to_btor2t::is_signed(const typet &type) const
   if(type.id() == ID_signedbv)
     return true;
 
+  // A bit-field keeps its declared signedness at its reduced storage width.
+  // Its promotion to the underlying integer type must sign-extend negatives.
+  if(type.id() == ID_c_bit_field)
+    return is_signed(to_c_bit_field_type(type).underlying_type());
+
   // 枚举类型：检查底层类型
   if(type.id() == ID_c_enum)
   {
@@ -565,6 +570,23 @@ btor2_nid_t expr_to_btor2t::convert(const exprt &expr)
   {
     result = convert_floatbv_predicate(to_unary_expr(expr));
   }
+  else if(expr.id() == ID_sign)
+  {
+    // Match boolbvt: signbit observes the representation, including negative
+    // zero and signed NaNs; it is not a numerical comparison against zero.
+    const auto &operand = to_sign_expr(expr).op();
+    const auto width = get_width(operand.type());
+    const auto value = convert(operand);
+    if(width && value)
+    {
+      const auto id = operand.type().id();
+      if(id == ID_unsignedbv)
+        result = builder.zero(builder.get_bool_sort());
+      else if(id == ID_signedbv || id == ID_fixedbv || id == ID_floatbv)
+        result =
+          builder.slice(builder.get_bool_sort(), value, *width - 1, *width - 1);
+    }
+  }
   //--- 条件表达式 (if-then-else) ---
   else if(expr.id() == ID_if)
   {
@@ -696,6 +718,12 @@ btor2_nid_t expr_to_btor2t::convert(const exprt &expr)
   {
     result = convert_byte_extract(expr);
   }
+  else if(
+    expr.id() == ID_byte_update_little_endian ||
+    expr.id() == ID_byte_update_big_endian)
+  {
+    result = convert_byte_update(expr);
+  }
   else if(expr.id() == ID_bswap)
   {
     result = convert_bswap(to_bswap_expr(expr));
@@ -745,7 +773,10 @@ btor2_nid_t expr_to_btor2t::convert_nondet(const side_effect_exprt &expr)
     return 0;
   }
 
-  const std::string name = "nondet_" + std::to_string(nondet_counter++);
+  const auto sample = expr.get("C_c2btor_array_check_sample");
+  const std::string name =
+    (sample.empty() ? "nondet_" : "__c2btor_array_check_" + id2string(sample) + "$") +
+    std::to_string(nondet_counter++);
   const auto input = builder.input(sort, name);
   if(track_event_inputs)
     event_input_nodes.push_back(input);
@@ -817,7 +848,12 @@ btor2_nid_t expr_to_btor2t::convert_constant(const constant_exprt &expr)
   // floating-point sort, but the downstream bit-blasted operations use exactly
   // this packed bit-vector representation.
   if(expr.type().id() == ID_floatbv)
-    return builder.constd(sort, ieee_float_valuet(expr).pack());
+    // Repacking through ieee_float_valuet would discard NaN payload bits.
+    // Match boolbvt::convert_constant, including union representation views.
+    return builder.constd(
+      sort,
+      bvrep2integer(
+        expr.get_value(), to_floatbv_type(expr.type()).get_width(), false));
 
   // 处理整数常量
   mp_integer value;

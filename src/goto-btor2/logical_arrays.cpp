@@ -121,6 +121,51 @@ bool supported_initializer(
   }
   return false;
 }
+
+std::optional<mp_integer>
+initializer_elements(const exprt &expr, const namespacet &ns)
+{
+  // Literal stores normally match their declared extent. Include their full
+  // flattened span too, so even synthetic overlong initializers cannot wrap
+  // onto a live element after projecting the native storage index.
+  if(expr.id() == ID_array)
+  {
+    mp_integer result = 0;
+    for(const auto &operand : expr.operands())
+    {
+      const auto count = initializer_elements(operand, ns);
+      if(!count)
+        return {};
+      result += *count;
+    }
+    return result;
+  }
+  if(expr.id() == ID_array_of && expr.operands().size() == 1)
+  {
+    const auto type = follow_tag_type(expr.type(), ns);
+    const auto count = numeric_cast<mp_integer>(
+      simplify_expr(to_array_type(type).size(), ns));
+    const auto leaves = initializer_elements(expr.operands()[0], ns);
+    if(!count || *count < 0 || !leaves)
+      return {};
+    return *count * *leaves;
+  }
+  return mp_integer(1);
+}
+
+std::size_t capacity_index_width(mp_integer elements)
+{
+  if(elements <= 1)
+    return 1;
+  --elements;
+  std::size_t width = 0;
+  while(elements != 0)
+  {
+    ++width;
+    elements /= 2;
+  }
+  return width;
+}
 } // namespace
 
 logical_arrayst::logical_arrayst(
@@ -246,6 +291,7 @@ void logical_arrayst::collect(const goto_programt &program)
       array.dimensions.push_back({dimension.size, *w, 0, 0});
       array.index_width += *w;
     }
+    array.source_index_width = array.index_width;
     if(
       complete && !array.dimensions.empty() &&
       (!array.static_lifetime || array.initializer.is_nil() ||
@@ -411,7 +457,8 @@ void logical_arrayst::collect(const goto_programt &program)
         upper.back() = 0; // Invalid dimensions have no in-bounds accesses.
       if(
         !upper.back() &&
-        (encoding.bitvectors || encoding.mixed || encoding.max_object_bytes))
+        (encoding.bitvectors || encoding.mixed || encoding.max_object_bytes ||
+         encoding.native_index_reduction))
       {
         // The byte-capacity analysis casts sizes to pointer width. Never feed
         // it a wider dimension or a product that can wrap at that boundary.
@@ -469,7 +516,116 @@ void logical_arrayst::collect(const goto_programt &program)
         array.packed_width =
           std::max<std::size_t>(1, numeric_cast_v<std::size_t>(bits));
     }
+    if(array.native && bounded && encoding.native_index_reduction)
+    {
+      mp_integer storage_elements = *array.upper_elements;
+      bool complete_initializers = true;
+      const auto include_initializer = [&](const exprt &initializer)
+      {
+        if(initializer.is_nil())
+          return;
+        const auto leaves = initializer_elements(initializer, ns);
+        if(leaves)
+          storage_elements = std::max(storage_elements, *leaves);
+        else
+          complete_initializers = false;
+      };
+      include_initializer(array.initializer);
+      for(const auto &instruction : program.instructions)
+        if(
+          instruction.is_assign() &&
+          instruction.assign_lhs().id() == ID_symbol &&
+          to_symbol_expr(instruction.assign_lhs()).get_identifier() == array.id &&
+          instruction.assign_rhs().id() == ID_array)
+          include_initializer(instruction.assign_rhs());
+      if(complete_initializers)
+        array.index_width =
+          std::min(array.index_width, capacity_index_width(storage_elements));
+    }
   }
+  // Certified whole-storage copies exchange the same native Array sort.
+  // Declaration-site bounds may differ even for structurally equal VLA types;
+  // use one width for the entire copy-connected component.
+  for(bool changed = true; changed;)
+  {
+    changed = false;
+    for(const auto &copy : certified_copies)
+      if(arrays.count(copy.first) && arrays.count(copy.second))
+      {
+        auto &destination = arrays.at(copy.first);
+        auto &source = arrays.at(copy.second);
+        if(destination.native && source.native)
+        {
+          const auto width =
+            std::max(destination.index_width, source.index_width);
+          changed |= destination.index_width != width ||
+                     source.index_width != width;
+          destination.index_width = source.index_width = width;
+        }
+      }
+  }
+  // A proved one-cell native store has exactly the observable choices of one
+  // element BV. Keep source-width validity predicates and dimension snapshots;
+  // invalid accesses still cannot alias this cell. Do not specialize zero
+  // extents or any copy component that may observe additional storage cells.
+  std::map<irep_idt, bool> scalar_cells;
+  for(const auto &entry : arrays)
+  {
+    const auto &array = entry.second;
+    bool eligible =
+      encoding.native_index_reduction && !array.unused && array.native &&
+      array.upper_elements && *array.upper_elements == 1;
+    const auto check_initializer = [&](const exprt &initializer)
+    {
+      if(initializer.is_nil())
+        return;
+      const auto span = initializer_elements(initializer, ns);
+      if(!span || *span > 1)
+        eligible = false;
+    };
+    check_initializer(array.initializer);
+    for(const auto &instruction : program.instructions)
+      if(
+        instruction.is_assign() &&
+        instruction.assign_lhs().id() == ID_symbol &&
+        to_symbol_expr(instruction.assign_lhs()).get_identifier() == array.id)
+      {
+        if(
+          instruction.assign_rhs().id() == ID_array ||
+          instruction.assign_rhs().id() == ID_array_of)
+          check_initializer(instruction.assign_rhs());
+        // Source-level nondet-loop recovery expands a native Array input.
+        // Retain that representation until scalar summary recovery exists.
+        if(!instruction.source_location()
+              .get("c2btor_nondet_summary_group")
+              .empty())
+          eligible = false;
+      }
+    scalar_cells.emplace(entry.first, eligible);
+  }
+  for(bool changed = true; changed;)
+  {
+    changed = false;
+    for(const auto &copy : certified_copies)
+      if(arrays.count(copy.first) && arrays.count(copy.second))
+      {
+        auto &destination = scalar_cells.at(copy.first);
+        auto &source = scalar_cells.at(copy.second);
+        if(destination != source)
+        {
+          destination = source = false;
+          changed = true;
+        }
+      }
+  }
+  for(auto &entry : arrays)
+    if(scalar_cells.at(entry.first))
+    {
+      auto &array = entry.second;
+      array.native = false;
+      array.packed_width = array.element_width;
+      array.singleton_scalarized = true;
+    }
 }
 
 bool logical_arrayst::owns_lvalue(const exprt &expr) const
@@ -1033,10 +1189,16 @@ json_arrayt logical_arrayst::metadata() const
       : array.native ? "array"
                      : "bitvector");
     object["unused_storage"] = jsont::json_boolean(array.unused);
+    object["singleton_scalarized"] =
+      jsont::json_boolean(array.singleton_scalarized);
     object["element_width"] = json_numbert(std::to_string(array.element_width));
     object["source_element_width"] =
       json_numbert(std::to_string(array.source_width));
     object["index_width"] = json_numbert(std::to_string(array.index_width));
+    object["source_index_width"] =
+      json_numbert(std::to_string(array.source_index_width));
+    object["index_width_reduced"] =
+      jsont::json_boolean(array.index_width < array.source_index_width);
     object["rank"] = json_numbert(std::to_string(array.dimensions.size()));
     object["static_lifetime"] = jsont::json_boolean(array.static_lifetime);
     object["semantics"] = json_stringt(

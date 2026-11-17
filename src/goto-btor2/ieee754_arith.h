@@ -12,9 +12,11 @@
 
 // BTOR2 floating operations. Basic arithmetic, conversions and integral
 // rounding reuse CBMC float_utilst through btor2_propt/btor2_float_utilst.
-// Functional udiv/urem replace CBMC's relational significand divider.
+// Functional mul/udiv/urem encode exact significand arithmetic.
 // sqrt/FMA/remainder retain dedicated IEEE circuits. Both paths support the
-// five CBMC rounding modes, including runtime mode selection, and binary32/64.
+// five CBMC rounding modes, including runtime mode selection, and binary32/64/128.
+// CBMC's implicit-leading-bit 79/96-bit approximations are also accepted;
+// explicit-leading-bit x87 encodings remain unsupported.
 // Invalid-mode fallback in CBMC's rounding circuit is semantic nondeterminism;
 // no auxiliary constraints, bads, or execution guards are generated.
 class ieee754_aritht
@@ -64,10 +66,10 @@ public:
 
 private:
   btor2_buildert &b;
-  std::size_t width; // total encoding width (32/64)
-  std::size_t P;     // significand width incl. hidden bit (24/53)
-  std::size_t E;     // exponent field width (8/11)
-  std::size_t EW;    // signed work width shared by both supported formats
+  std::size_t width; // total encoding width (32/64/79/96/128)
+  std::size_t P;     // significand width including the implicit leading bit
+  std::size_t E;     // exponent field width (8/11/15)
+  std::size_t EW;    // signed exponent work width (13/17)
   mp_integer bias;
   btor2_nid_t mode;
 

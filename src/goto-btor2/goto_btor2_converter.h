@@ -173,6 +173,8 @@ public:
   bool convert(std::ostream &out, std::ostream *source_map = nullptr);
 
 private:
+  // A finite formula-construction budget, not a loop-unwinding limit.
+  static constexpr std::size_t max_block_instructions = 1024;
   goto_programt program;       ///< Owned copy; optional scalar projection.
   const namespacet ns;           ///< 命名空间
   messaget &log;                 ///< 消息处理器

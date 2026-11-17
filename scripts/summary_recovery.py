@@ -24,6 +24,8 @@ class SummaryRecovery:
         groups = report.get("nondet_summaries", [])
         if len(groups) != count:
             raise ValueError("incomplete nondet initialization summary certificates")
+        layouts = {entry["symbol"]: entry
+                   for entry in mapping.get("memory", {}).get("logical_arrays", [])}
         for group in groups:
             identity = group["id"]
             calls = group["calls"]
@@ -43,21 +45,34 @@ class SummaryRecovery:
                 if symbol in bindings:
                     raise ValueError("duplicate array binding in a nondet summary")
                 declaration = model.by_node.get(node)
-                if declaration is None or declaration.kind != "input" or declaration.sort.kind != "array":
-                    raise ValueError("nondet summary input was removed or is not a native array input")
-                bindings[symbol] = node
+                if declaration is None or declaration.kind != "input":
+                    raise ValueError("nondet summary input is missing from the model")
+                sort = declaration.sort
+                if sort.kind == "array":
+                    width = sort.width
+                else:
+                    layout = layouts.get(symbol, {})
+                    width, elements = layout.get("element_width"), layout.get("upper_elements")
+                    if (sort.kind != "bitvec" or layout.get("storage") != "bitvector" or
+                            type(width) is not int or width <= 0 or
+                            type(elements) is not int or elements <= 0 or
+                            width * elements != sort.width):
+                        raise ValueError("nondet summary input has an invalid packed array layout")
+                bindings[symbol] = node, width
             if set(bindings) != members:
                 raise ValueError("summary input bindings do not cover all original source calls")
             for call in calls:
-                declaration = model.by_node[bindings[call["array_symbol"]]]
+                node, width = bindings[call["array_symbol"]]
+                sort = model.by_node[node].sort
                 if (not call["nondet_function"].startswith("__VERIFIER_nondet_") or
                         call["result_type"] not in {"signedbv", "unsignedbv"} or
-                        call["result_width"] != declaration.sort.width):
+                        call["result_width"] != width):
                     raise ValueError("unsupported source return or storage width in nondet summary")
                 first = initial * int(call["index_coefficient"]) + int(call["index_constant"])
                 last = ((initial + iterations - 1) * int(call["index_coefficient"]) +
                         int(call["index_constant"]))
-                if min(first, last) < 0 or max(first, last) >= 1 << declaration.sort.index_width:
+                capacity = 1 << sort.index_width if sort.kind == "array" else sort.width // width
+                if min(first, last) < 0 or max(first, last) >= capacity:
                     raise ValueError("nondet summary indexes exceed original input sort")
             self.groups[identity] = dict(initial=initial, iterations=iterations,
                                          calls=calls, bindings=bindings,
@@ -75,15 +90,20 @@ class SummaryRecovery:
         if identity not in self.groups:
             raise ValueError("executed array summary lacks an expansion certificate")
         group = self.groups[identity]
-        node = group["bindings"].get(symbol)
-        if node is None or node != binding["input_node"]:
+        sample = group["bindings"].get(symbol)
+        if sample is None or sample[0] != binding["input_node"]:
             raise ValueError("executed summary array binding differs from its certificate")
+        node, _ = sample
         values = self.pending.setdefault(identity, {})
         if symbol in values:
             raise ValueError("summary group reentered before all array inputs were collected")
         value = self.trace.frames.get(time, {}).get("inputs", {}).get(node)
-        if not isinstance(value, ArrayValue):
-            raise ValueError(f"missing original backend array input for summary at frame {time}")
+        sort = self.model.by_node[node].sort
+        if sort.kind == "array":
+            if not isinstance(value, ArrayValue):
+                raise ValueError(f"missing original backend array input for summary at frame {time}")
+        elif not isinstance(value, str) or len(value) != sort.width or set(value) - {"0", "1"}:
+            raise ValueError(f"missing or invalid original packed array input for summary at frame {time}")
         values[symbol] = (time, value)
         if set(values) != set(group["bindings"]):
             return
@@ -94,11 +114,16 @@ class SummaryRecovery:
             counter = group["initial"] + iteration
             for call in group["calls"]:
                 symbol = call["array_symbol"]
-                input_frame, array = values[symbol]
-                input_node = group["bindings"][symbol]
+                input_frame, value = values[symbol]
+                input_node, width = group["bindings"][symbol]
                 sort = self.model.by_node[input_node].sort
                 index = counter * int(call["index_coefficient"]) + int(call["index_constant"])
-                bits = array.entries.get(format(index, f"0{sort.index_width}b"), array.default)
+                if sort.kind == "array":
+                    bits = value.entries.get(format(index, f"0{sort.index_width}b"), value.default)
+                else:
+                    # Logical-array element zero occupies the least significant bits.
+                    end = sort.width - index * width
+                    bits = value[end - width:end]
                 if bits is None:
                     raise ValueError("summary source sample has no explicit backend array cell or default")
                 if len(bits) != call["result_width"] or set(bits) - {"0", "1"}:

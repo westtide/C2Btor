@@ -107,6 +107,10 @@ def check_counter(event, time, observations, model, executed):
     # predicate controls the call and its value is the input at this frame.
 
 
+class HeapBudgetExceeded(ValueError):
+    """A source violation could not be certified within the heap capacity."""
+
+
 def recover(model_path, map_path, cex_path, output):
     """The only unsafe recovery API: artifacts in, requested YAML file out."""
     mapping, model = load_map(map_path, model_path)
@@ -135,12 +139,22 @@ def recover(model_path, map_path, cex_path, output):
             observations.pop(end, None)
         if set(observations) != set(backend.frames):
             raise ValueError("simulator and counterexample frame counts differ")
+        heap = mapping.get("memory", {})
+        bounded = heap.get("allocation_storage_policy") == "explicit-budget"
+        overflow = heap.get("allocation_overflow_state")
         candidate = scratch / "witness.yml"
         with candidate.open("w") as outgoing:
             writer = SequenceWriter(outgoing, metadata)
             reached = False
             for time in backend.frames:
                 signals = observations[time]
+                if bounded:
+                    try:
+                        bits = node_bits(overflow, signals, model, "heap budget")
+                    except ValueError as error:
+                        raise HeapBudgetExceeded("could not certify the counterexample's heap budget") from error
+                    if bits != "0":
+                        raise HeapBudgetExceeded("counterexample allocates past the heap budget")
                 pc = int(node_bits(mapping["pc_node"], signals, model, "PC"), 2)
                 events = block_events(mapping, pc, signals, model.nodes)
                 # Validate every retained call counter, including inactive calls.

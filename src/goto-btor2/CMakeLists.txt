@@ -4,6 +4,8 @@ add_library(goto-btor2
   object_copy.cpp
   memory_capacity.cpp
   memory_capacity.h
+  memory_pointer_tags.cpp
+  memory_pointer_tags.h
   symbolic_heap_cells.cpp
   symbolic_heap_cells.h
   heap_model.h
@@ -13,6 +15,12 @@ add_library(goto-btor2
   logical_arrays.h
   array_loop_summary.cpp
   array_loop_summary.h
+  array_value_pruning.cpp
+  array_value_pruning.h
+  polynomial_invariants.cpp
+  polynomial_invariants.h
+  range_cast_lifting.cpp
+  range_cast_lifting.h
   array_uniform_pruning.cpp
   array_uniform_pruning.h
   array_relation_pruning.cpp
@@ -50,12 +58,16 @@ add_library(goto-btor2
   scalar_projection.h
   optimization_options.h
   pre_state_optimization.cpp
+  floating_constants.cpp
+  floating_constants.h
   pre_state_optimization.h
   goto_btor2_unroll.cpp
   goto_btor2_unroll.h
   simplify_callback_targets.cpp
   simplify_callback_targets.h
   lower_recursive_calls.cpp
+  setjmp_model.cpp
+  setjmp_model.h
   lower_recursive_calls.h
   lower_float_operations.cpp
   lower_float_operations.h

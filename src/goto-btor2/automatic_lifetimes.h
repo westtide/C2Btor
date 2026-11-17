@@ -14,8 +14,238 @@
 
 #include <goto-programs/cfg.h>
 
+#include <cstdlib>
+#include <iostream>
+#include <functional>
 #include <map>
 #include <vector>
+
+// Observations that can affect source assertions, reachability, or memory
+// effects. This is a proof input for lifetime reuse, not a program rewrite.
+// If an observed value is loaded through memory, every memory-backed symbol
+// remains relevant because an unresolved alias may supply that value.
+inline std::set<const goto_programt::instructiont *>
+automatic_lifetime_observations(
+  const goto_programt &program,
+  const namespacet &ns,
+  const std::set<irep_idt> &memory_objects)
+{
+  std::set<const goto_programt::instructiont *> observed;
+  std::set<irep_idt> needed;
+  const auto observe_expression = [&](const exprt &expr) {
+    find_symbols_sett ids;
+    find_type_and_expr_symbols(expr, ids);
+    needed.insert(ids.begin(), ids.end());
+    if(has_subexpr(expr, [](const exprt &part) {
+         return part.id() == ID_dereference || part.id() == ID_member ||
+                part.id() == ID_index ||
+                part.id() == ID_byte_extract_little_endian ||
+                part.id() == ID_byte_extract_big_endian ||
+                part.id() == ID_pointer_object;
+       }))
+      needed.insert(memory_objects.begin(), memory_objects.end());
+  };
+  const auto observe_instruction = [&](const goto_programt::instructiont &ins) {
+    observed.insert(&ins);
+    observe_expression(ins.code());
+    if(ins.has_condition())
+      observe_expression(ins.condition());
+  };
+  for(const auto &ins : program.instructions)
+  {
+    const bool effect = has_subexpr(ins.code(), [](const exprt &part) {
+      return part.type().get_bool(ID_C_volatile) ||
+             (part.id() == ID_side_effect &&
+              part.get(ID_statement) != ID_nondet);
+    });
+    if(ins.has_condition() || ins.is_function_call() || ins.is_other() || effect ||
+       ins.source_location().get_bool("c2btor_witness_value_root"))
+      observe_instruction(ins);
+    if(ins.is_assign() && ins.assign_lhs().id() != ID_symbol)
+    {
+      observe_instruction(ins);
+      needed.insert(memory_objects.begin(), memory_objects.end());
+    }
+  }
+  std::size_t previous;
+  do
+  {
+    previous = needed.size();
+    for(const auto &ins : program.instructions)
+      if(ins.is_assign() && ins.assign_lhs().id() == ID_symbol &&
+         needed.count(to_symbol_expr(ins.assign_lhs()).get_identifier()))
+        observe_instruction(ins);
+    const auto symbols = needed;
+    for(const auto &id : symbols)
+    {
+      const symbolt *symbol = nullptr;
+      if(!ns.lookup(id, symbol) && symbol && symbol->value.is_not_nil())
+        observe_expression(symbol->value);
+    }
+  } while(needed.size() != previous);
+  return observed;
+}
+
+/// A second, independent certificate for a recurrent automatic object whose
+/// storage is reused across activations: the object's address never escapes and
+/// every observation of it is dominated by an assignment. To read a stale value
+/// a path would have to reach an observation without executing the assignment,
+/// which the must-definition analysis below rules out, so reuse is sound no
+/// matter what unrelated pointers do. This covers the common inlining pattern
+/// `int len = 0;` inside a loop body, where the general alias certificate gives
+/// up on unrelated pointer provenance.
+inline bool automatic_object_is_overwritten_before_use(
+  const goto_programt &program,
+  const namespacet &ns,
+  const irep_idt &owner,
+  const std::set<const goto_programt::instructiont *> &observations)
+{
+  if(program.instructions.empty())
+    return false;
+  // 1) The address of the object itself must never escape: no alias can then
+  //    observe the storage. `&p->field` takes the address of memory that `p`
+  //    points to, not of the pointer variable `p`, so only an address-of chain
+  //    that bottoms out in `owner` itself counts.
+  std::function<bool(const exprt &)> exposes_address =
+    [&](const exprt &expr) -> bool
+  {
+    // `va_start(ap, last)` takes the address of its last named parameter only
+    // to locate the first variadic argument; the value of `last` is never read
+    // through it. Treating that single use as harmless is exact and it is what
+    // makes inlined printf-like bodies reusable.
+    if(
+      expr.id() == ID_side_effect &&
+      expr.get(ID_statement) == "va_start")
+      return false;
+    if(expr.id() == ID_address_of)
+    {
+      exprt object = to_address_of_expr(expr).object();
+      while(
+        object.id() == ID_member || object.id() == ID_index ||
+        object.id() == ID_typecast)
+      {
+        object = object.id() == ID_typecast
+                   ? to_typecast_expr(object).op()
+                   : object.operands().front();
+      }
+      if(
+        object.id() == ID_symbol &&
+        to_symbol_expr(object).get_identifier() == owner)
+        return true;
+    }
+    for(const auto &operand : expr.operands())
+      if(exposes_address(operand))
+        return true;
+    return false;
+  };
+  for(const auto &instruction : program.instructions)
+  {
+    if(exposes_address(instruction.code()))
+      return false;
+    if(instruction.has_condition() && exposes_address(instruction.condition()))
+      return false;
+  }
+
+  struct payloadt
+  {
+  };
+  cfg_baset<payloadt> cfg;
+  cfg(program);
+  const auto entry = cfg.get_node_index(program.instructions.begin());
+
+  // 2) Must-definition: DECL kills, assignment to the object defines, joins
+  //    take the conjunction. Initialised optimistically so that cycles
+  //    stabilise, with the function entry undefined.
+  std::vector<char> in(cfg.size(), 1), out(cfg.size(), 1);
+  in[entry] = false;
+  out[entry] = false;
+  bool changed = true;
+  while(changed)
+  {
+    changed = false;
+    for(std::size_t node = 0; node < cfg.size(); ++node)
+    {
+      bool value;
+      if(node == entry)
+        value = false;
+      else if(cfg[node].in.empty())
+        value = true; // unreachable
+      else
+      {
+        value = true;
+        for(const auto &predecessor : cfg[node].in)
+          value = value && (out[predecessor.first] != 0);
+      }
+      const auto &pc = *cfg[node].PC;
+      const bool kills = pc.is_decl() &&
+        pc.decl_symbol().get_identifier() == owner;
+      const bool defines =
+        pc.is_assign() && pc.assign_lhs().id() == ID_symbol &&
+        to_symbol_expr(pc.assign_lhs()).get_identifier() == owner;
+      const bool next = kills ? false : (value || defines);
+      if((in[node] != 0) != value || (out[node] != 0) != next)
+      {
+        in[node] = value ? 1 : 0;
+        out[node] = next ? 1 : 0;
+        changed = true;
+      }
+    }
+  }
+
+  // A store does not read the value of the destination object, but evaluating
+  // its address can read other values, as in *p = v and a[i] = v.
+  const auto reads_lvalue_address =
+    [&](const auto &self, const exprt &lhs) -> bool
+  {
+    if(lhs.id() == ID_symbol)
+      return false;
+    if(lhs.id() == ID_member)
+      return self(self, to_member_expr(lhs).compound());
+    if(lhs.id() == ID_index)
+    {
+      const auto &index = to_index_expr(lhs);
+      return has_symbol_expr(index.index(), owner, true) ||
+             (index.array().type().id() == ID_pointer
+                ? has_symbol_expr(index.array(), owner, true)
+                : self(self, index.array()));
+    }
+    if(lhs.id() == ID_typecast)
+      return self(self, to_typecast_expr(lhs).op());
+    return has_symbol_expr(lhs, owner, true);
+  };
+
+  // 3) Every read of the object must already be defined on all paths.
+  bool specific = false;
+  for(auto pc = program.instructions.begin(); pc != program.instructions.end(); ++pc)
+  {
+    if(
+      (pc->is_decl() && pc->decl_symbol().get_identifier() == owner) ||
+      (pc->is_dead() && pc->dead_symbol().get_identifier() == owner))
+      continue;
+    bool reads_owner = pc->is_assign()
+                         ? (has_symbol_expr(pc->assign_rhs(), owner, true) ||
+                            reads_lvalue_address(
+                              reads_lvalue_address, pc->assign_lhs()))
+                         : has_symbol_expr(pc->code(), owner, true);
+
+    if(pc->has_condition())
+      reads_owner |= has_symbol_expr(pc->condition(), owner, true);
+    if(!reads_owner)
+      continue;
+    specific = true;
+    if(in[cfg.get_node_index(pc)] == 0)
+    {
+      if(std::getenv("C2BTOR_DEBUG_LIFETIME") != nullptr)
+        std::cerr << "must-def failed for " << id2string(owner) << " at line "
+                  << pc->source_location().get_line() << "\n";
+      return false;
+    }
+  }
+  if(std::getenv("C2BTOR_DEBUG_LIFETIME") != nullptr)
+    std::cerr << "must-def " << (specific ? "certified " : "no observations ")
+              << id2string(owner) << "\n";
+  return specific;
+}
 
 /// A deliberately small, sufficient certificate for reusing physical storage.
 /// Pointer values must remain in non-addressed automatic scalar aliases, and
@@ -27,7 +257,8 @@ inline bool automatic_object_reuse_is_safe(
   const namespacet &ns,
   const irep_idt &owner,
   const std::set<irep_idt> &memory_objects,
-  bool internal_byte_snapshot = false)
+  bool internal_byte_snapshot = false,
+  const std::set<const goto_programt::instructiont *> *observations = nullptr)
 {
   if(program.instructions.empty())
     return false;
@@ -35,6 +266,24 @@ inline bool automatic_object_reuse_is_safe(
   for(const auto &instruction : program.instructions)
     if(instruction.is_decl())
       declared.insert(instruction.decl_symbol().get_identifier());
+  std::set<irep_idt> bound_parameters;
+  for(const auto &instruction : program.instructions)
+  {
+    if(
+      !instruction.is_assign() ||
+      !instruction.source_location().get_bool("c2btor_parameter_binding") ||
+      instruction.assign_lhs().id() != ID_symbol ||
+      instruction.assign_lhs().type().id() != ID_pointer)
+      continue;
+    const auto id =
+      to_symbol_expr(instruction.assign_lhs()).get_identifier();
+    const symbolt *symbol = nullptr;
+    if(
+      !ns.lookup(id, symbol) && symbol && symbol->is_parameter &&
+      symbol->type.id() == ID_pointer && !symbol->is_static_lifetime &&
+      declared.count(id) && !memory_objects.count(id))
+      bound_parameters.insert(id);
+  }
   std::set<irep_idt> aliases;
   const auto origin = [&](const auto &self, const exprt &e) -> bool
   {
@@ -94,7 +343,8 @@ inline bool automatic_object_reuse_is_safe(
       const symbolt *symbol = nullptr;
       if(
         ns.lookup(id, symbol) || !symbol || symbol->is_static_lifetime ||
-        symbol->is_parameter || !declared.count(id) || memory_objects.count(id))
+        (symbol->is_parameter && !bound_parameters.count(id)) ||
+        !declared.count(id) || memory_objects.count(id))
         return false;
       changed |= aliases.insert(id).second;
     }
@@ -162,6 +412,8 @@ inline bool automatic_object_reuse_is_safe(
   // A separate must-provenance analysis admits non-addressed pointer states
   // containing NULL, fresh dynamic identities, or known other objects. In particular, library
   // allocation bookkeeping need not prevent unrelated local storage reuse.
+  // Memory-backed scalar pointers are tracked too: inlining copies actual
+  // arguments through these slots. Indirect writes invalidate their facts.
   // Unknown parameters, loads and partially initialized aliases never qualify.
   std::map<irep_idt, std::size_t> pointer_indices;
   for(const auto &instruction : program.instructions)
@@ -175,7 +427,7 @@ inline bool automatic_object_reuse_is_safe(
       const symbolt *symbol = nullptr;
       if(
         !ns.lookup(id, symbol) && symbol && symbol->type.id() == ID_pointer &&
-        !memory_objects.count(id) && !pointer_indices.count(id))
+        !pointer_indices.count(id))
         pointer_indices.emplace(id, pointer_indices.size());
     }
   }
@@ -263,6 +515,20 @@ inline bool automatic_object_reuse_is_safe(
     pointer_pending.pop_back();
     auto outgoing = pointer_incoming[node];
     const auto &instruction = *cfg[node].PC;
+    const bool indirect_write =
+      instruction.is_assign() && instruction.assign_lhs().id() != ID_symbol;
+    const bool unknown_effect =
+      instruction.is_function_call() ||
+      (instruction.is_other() &&
+       instruction.code().get_statement() != "c2btor_deallocate" &&
+       (instruction.code().get_statement() != ID_expression ||
+        has_subexpr(instruction.code(), [](const exprt &e) {
+          return e.id() == ID_side_effect;
+        })));
+    if(indirect_write || unknown_effect)
+      for(const auto &pointer : pointer_indices)
+        if(memory_objects.count(pointer.first))
+          outgoing[pointer.second] = 3;
     if(instruction.is_decl() || instruction.is_dead())
     {
       const auto id = instruction.is_decl()
@@ -343,6 +609,17 @@ inline bool automatic_object_reuse_is_safe(
   {
     const auto &instruction = *pc;
     const auto node = cfg.get_node_index(pc);
+    // Pure copies whose values cannot affect any observation do not expose
+    // this object's identity. Retain all actual instructions in the model;
+    // skip only this conservative proof obligation. Explicit identity
+    // transport, side effects, and volatile accesses still use strict checks.
+    if(observations && !observations->count(&instruction) &&
+       instruction.is_assign() && instruction.assign_lhs().id() == ID_symbol &&
+       !transports(transports, instruction.assign_rhs()) &&
+       !has_subexpr(instruction.assign_rhs(), [](const exprt &e) {
+         return e.id() == ID_side_effect || e.type().get_bool(ID_C_volatile);
+       }))
+      continue;
     // Unknown addresses matter while this lifetime can be observed. Facts
     // computed outside it may flow in, so every pointer read during a live
     // lifetime must still have owner-disjoint provenance or be a tracked alias.
@@ -395,9 +672,12 @@ inline bool automatic_object_reuse_is_safe(
         const symbolt *symbol = nullptr;
         if(ns.lookup(id, symbol) || !symbol)
           return true;
-        // An inlined parameter with DECL/assignment is a local value. Its
-        // provenance is checked at the reads below, not at its assignment LHS.
-        if(symbol->is_parameter || !declared.count(id))
+        // A marked inlined binding with retained local storage is not another
+        // entry input. Its actual value still needs the provenance/lifetime
+        // checks below, including aliases dying before their owner.
+        if(
+          (symbol->is_parameter && !bound_parameters.count(id)) ||
+          !declared.count(id))
           return !owner_disjoint_pointer(
             owner_disjoint_pointer, e, pointer_incoming[node]);
       }

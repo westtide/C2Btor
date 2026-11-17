@@ -25,6 +25,7 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 #include <util/arith_tools.h>
 #include <util/bitvector_expr.h>
 #include <util/bitvector_types.h>
+#include <util/byte_operators.h>
 #include <util/ieee_float.h>
 #include <util/pointer_offset_size.h>
 #include <util/simplify_expr.h>
@@ -626,6 +627,35 @@ btor2_nid_t expr_to_btor2t::convert_concatenation(const concatenation_exprt &exp
   }
 
   return *result_width == *final_width ? result : 0;
+}
+
+btor2_nid_t expr_to_btor2t::convert_byte_update(const exprt &expr)
+{
+  const auto &update = to_byte_update_expr(expr);
+  const auto width = get_width(update.op().type());
+  const auto value_width = get_width(update.value().type());
+  const auto offset = numeric_cast<mp_integer>(update.offset());
+  if(!width || !value_width || !offset || *offset < 0)
+    return 0;
+  const mp_integer start = *offset * update.get_bits_per_byte();
+  if(start + *value_width > *width)
+    return 0; // Retain an explicit unsupported boundary for partial writes.
+  const auto old = convert(update.op()), value = convert(update.value());
+  if(!old || !value)
+    return 0;
+  const unsigned low = numeric_cast_v<unsigned>(
+    expr.id() == ID_byte_update_little_endian
+      ? start
+      : mp_integer(*width - *value_width) - start);
+  const auto sort = builder.get_or_create_bitvec_sort(*width);
+  const auto mask =
+    builder.constd(sort, ((mp_integer(1) << *value_width) - 1) << low);
+  const auto extended = *width == *value_width
+                          ? value
+                          : builder.uext(sort, value, *width - *value_width);
+  const auto shifted = builder.sll(sort, extended, builder.constd(sort, low));
+  return builder.lor(
+    sort, builder.land(sort, old, builder.lnot(sort, mask)), shifted);
 }
 
 btor2_nid_t expr_to_btor2t::convert_byte_extract(const exprt &expr)

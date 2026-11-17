@@ -10,10 +10,14 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 \*******************************************************************/
 
 #include "goto_btor2.h"
+#include "floating_constants.h"
 #include "goto_btor2_converter.h"
 #include "btor2_type_utils.h"
 #include "array_uniform_pruning.h"
 #include "array_relation_pruning.h"
+#include "polynomial_invariants.h"
+#include "range_cast_lifting.h"
+#include "array_value_pruning.h"
 
 #include <goto-programs/goto_functions.h>
 #include <util/arith_tools.h>
@@ -103,18 +107,23 @@ bool goto_to_btor2_convertert::convert(
       "array block optimization requires logical arrays and scalar blocks");
     return true;
   }
+  if(
+    optimizations.path_constants != path_constant_modet::NONE &&
+    !optimizations.state_projection)
+  {
+    conversion_error("Path-sensitive constants require pre-state optimization");
+    return true;
+  }
   if(optimizations.scalar_blocks && !large_block_encoding)
   {
     conversion_error("scalar block optimization requires LBE");
     return true;
   }
   if(optimizations.array_loop_summary &&
-     (!optimizations.logical_arrays || !array_encoding.object_memory ||
-      array_encoding.bitvectors))
+     (!optimizations.logical_arrays || !array_encoding.object_memory))
   {
     conversion_error(
-      "array loop summary requires logical arrays, object memory, and "
-      "array or mixed encoding");
+      "array loop summary requires logical arrays and object memory");
     return true;
   }
 
@@ -134,7 +143,19 @@ bool goto_to_btor2_convertert::convert(
   //-------------------------------------------------------------------------
   if(optimizations.state_projection)
   {
-    pre_state_report = optimize_before_state(program, ns);
+    const auto floating = propagate_floating_constants(program, ns);
+    log.status() << "Exact floating constant propagation: " << floating.replacements
+                 << " replacements, " << floating.guards << " constant guards, "
+                 << floating.unreachable << " unreachable instructions"
+                 << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance, "exact-floating-constant-propagation");
+    if(!optimizations.pre_state_constant_propagation)
+      log.status() << "Skipping pre-state constant propagation: auto optimization"
+                   << messaget::eom;
+    pre_state_report = optimize_before_state(
+      program, ns, optimizations.path_constants,
+      optimizations.pre_state_constant_propagation);
     btor2_record_source_transform(
       program, property_options.source_provenance, "pre-state-optimization");
     property_options.unreachable_assertions.insert(
@@ -147,7 +168,11 @@ bool goto_to_btor2_convertert::convert(
                  << " -> " << pre_state_report.after << " instructions; "
                  << pre_state_report.constants_replaced << " constant uses, "
                  << pre_state_report.removed_objects << " unused objects"
-                 << messaget::eom;
+                 << "; " << pre_state_report.folded_guards << " guards folded"
+                 << "; " << pre_state_report.finite_domain_points
+                 << " instructions with finite-domain facts; "
+                 << pre_state_report.reusable_guard_points
+                 << " instructions with reusable guards" << messaget::eom;
     if(!pre_state_report.skipped_reason.empty())
       log.status() << "Pre-state optimization retained the original program: "
                    << pre_state_report.skipped_reason << messaget::eom;
@@ -176,7 +201,9 @@ bool goto_to_btor2_convertert::convert(
   }
   const auto cleanup_after_summary = [&]()
   {
-    const auto after_summary = optimize_before_state(program, ns);
+    const auto after_summary = optimize_before_state(
+      program, ns, optimizations.path_constants,
+      optimizations.pre_state_constant_propagation);
     btor2_record_source_transform(
       program, property_options.source_provenance, "post-summary-pre-state-cleanup");
     property_options.unreachable_assertions.insert(
@@ -193,11 +220,60 @@ bool goto_to_btor2_convertert::convert(
       after_summary.forced_static_symbols.begin(),
       after_summary.forced_static_symbols.end());
   };
+  std::size_t pointwise_array_reads_pruned = 0;
+  if(optimizations.array_loop_summary && optimizations.array_pointwise)
+  {
+    pointwise_array_reads_pruned = prune_pointwise_array_reads(program, ns);
+    btor2_record_source_transform(
+      program, property_options.source_provenance, "pointwise-array-value-pruning");
+    log.status() << "Pointwise array value analysis: "
+                 << pointwise_array_reads_pruned << " in-bounds reads replaced"
+                 << messaget::eom;
+  }
   if(
     optimizations.state_projection &&
-    (array_summary_report.summarized || uniform_array_reads_pruned ||
+    (pointwise_array_reads_pruned || array_summary_report.summarized || uniform_array_reads_pruned ||
      equal_array_comparisons_pruned))
     cleanup_after_summary();
+  if(optimizations.range_cast_lifting)
+  {
+    const auto report = lift_range_proven_widening_casts(program, ns);
+    log.status() << "Range-certified cast lifting: " << report.lifted
+                 << "/" << report.candidates << " widening casts lifted"
+                 << messaget::eom;
+    if(!report.skipped_reason.empty())
+      log.status() << "Range-certified cast lifting retained original code: "
+                   << report.skipped_reason << messaget::eom;
+    for(const auto &diagnostic : report.diagnostics)
+      log.status() << "Range-certified cast certificate: " << diagnostic
+                   << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance,
+      "range-certified-widening-cast-lifting");
+    if(optimizations.state_projection && report.lifted)
+      cleanup_after_summary();
+  }
+  if(optimizations.polynomial_invariants)
+  {
+    const auto report = prune_polynomial_invariants(program, ns);
+    log.status() << "Polynomial invariant analysis: " << report.proved
+                 << "/" << report.candidates << " independently proved; "
+                 << report.equalities_replaced << " equalities and "
+                 << report.scalar_reads_replaced << " scalar reads replaced"
+                 << messaget::eom;
+    if(!report.skipped_reason.empty())
+      log.status() << "Polynomial invariant analysis retained original code: "
+                   << report.skipped_reason << messaget::eom;
+    for(const auto &diagnostic : report.diagnostics)
+      log.status() << "Polynomial invariant certificate: " << diagnostic
+                   << messaget::eom;
+    btor2_record_source_transform(
+      program, property_options.source_provenance,
+      "exact-polynomial-invariant-pruning");
+    if(optimizations.state_projection &&
+       (report.equalities_replaced || report.scalar_reads_replaced))
+      cleanup_after_summary();
+  }
   if(optimizations.scalar_loop_summary)
   {
     // Array pruning can leave empty counted loops. Cleaning first exposes
@@ -261,6 +337,17 @@ bool goto_to_btor2_convertert::convert(
                  << scalar_projection_report.lifetimes << " lifetimes"
                  << messaget::eom;
   }
+  // Source witness recovery currently needs the original array input values.
+  if(
+    optimizations.array_loop_summary && array_encoding.bitvectors &&
+    source_map == nullptr &&
+    summarize_array_check_loop(program, ns, array_summary_report.certified_arrays))
+  {
+    log.status() << "Array check loop summary: sampled one legal index"
+                 << messaget::eom;
+    if(optimizations.state_projection)
+      cleanup_after_summary();
+  }
   memory.collect(program);
   if(memory.failed)
     return true;
@@ -277,6 +364,7 @@ bool goto_to_btor2_convertert::convert(
     classify_block_states();
 
   memory.create_states();
+  log.debug() << "BTOR2 memory states created" << messaget::eom;
   if(memory.failed)
     return true;
   expr_converter.set_memory(&memory);
@@ -287,6 +375,7 @@ bool goto_to_btor2_convertert::convert(
   create_sorts();
   create_states();
   memory.initialize_static();
+  log.debug() << "BTOR2 static initialization encoded" << messaget::eom;
 
   //-------------------------------------------------------------------------
   // 阶段 3: 创建程序计数器状态
@@ -297,6 +386,8 @@ bool goto_to_btor2_convertert::convert(
   // 阶段 4: 处理指令，收集状态更新
   //-------------------------------------------------------------------------
   process_instructions();
+  log.debug() << "BTOR2 instructions encoded: " << builder.get_node_count()
+              << " nodes" << messaget::eom;
   if(source_map != nullptr ||
      (large_block_encoding && !optimizations.state_projection))
     emit_lbe_observations();
@@ -313,6 +404,7 @@ bool goto_to_btor2_convertert::convert(
   // 阶段 6: 生成属性（bad 和 constraint）
   //-------------------------------------------------------------------------
   generate_properties();
+  log.debug() << "BTOR2 transitions and properties encoded" << messaget::eom;
   if(source_map != nullptr)
     for(auto loc : location_order)
     {
@@ -538,6 +630,10 @@ btor2_nid_t goto_to_btor2_convertert::make_pc_const(unsigned loc)
 
 btor2_nid_t goto_to_btor2_convertert::make_pc_equals(unsigned loc)
 {
+  const auto found = locations.find(loc);
+  if(optimizations.state_projection && found != locations.end() &&
+     found->second.instruction->source_location().get_bool("c2btor_constant_unreachable"))
+    return builder.zero(builder.get_bool_sort());
   btor2_nid_t loc_const = make_pc_const(loc);
   return builder.eq(builder.get_bool_sort(), pc_state_nid, loc_const);
 }
@@ -714,7 +810,9 @@ void goto_to_btor2_convertert::generate_properties()
 
     for(const auto &[loc, cond_nid] : assumptions)
     {
-      btor2_nid_t at_loc = make_pc_equals(loc);
+      const auto execution_guard = locations.at(loc).pc_guard;
+      btor2_nid_t at_loc =
+        execution_guard ? execution_guard : make_pc_equals(loc);
       btor2_nid_t bool_sort = builder.get_bool_sort();
 
       // 约束：如果在此位置，则条件必须为真
@@ -779,6 +877,14 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
   configuration["lbe"] = jsont::json_boolean(large_block_encoding);
   configuration["optimize_state"] =
     jsont::json_boolean(optimizations.state_projection);
+  if(optimizations.path_constants != path_constant_modet::NONE)
+    configuration["path_sensitive_constants"] = jsont::json_boolean(true);
+  if(
+    optimizations.path_constants == path_constant_modet::FINITE_SETS ||
+    optimizations.path_constants == path_constant_modet::GUARDS)
+    configuration["path_sensitive_sets"] = jsont::json_boolean(true);
+  if(optimizations.path_constants == path_constant_modet::GUARDS)
+    configuration["path_sensitive_guards"] = jsont::json_boolean(true);
   configuration["logical_arrays"] =
     jsont::json_boolean(optimizations.logical_arrays);
   configuration["scalar_blocks"] =
@@ -787,6 +893,16 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
     jsont::json_boolean(optimizations.array_blocks);
   configuration["array_loop_summary"] =
     jsont::json_boolean(optimizations.array_loop_summary);
+  configuration["array_pointwise"] =
+    jsont::json_boolean(optimizations.array_pointwise);
+  configuration["native_index_reduction"] =
+    jsont::json_boolean(array_encoding.native_index_reduction);
+  configuration["polynomial_invariants"] =
+    jsont::json_boolean(optimizations.polynomial_invariants);
+  configuration["range_cast_lifting"] =
+    jsont::json_boolean(optimizations.range_cast_lifting);
+  configuration["pointer_tag_pruning"] =
+    jsont::json_boolean(array_encoding.pointer_tag_pruning);
   configuration["scalar_loop_summary"] =
     jsont::json_boolean(optimizations.scalar_loop_summary);
   configuration["symbolic_heap"] =
@@ -974,7 +1090,10 @@ void goto_to_btor2_convertert::write_source_map(std::ostream &out) const
     blocks_metadata["enabled"] = jsont::json_boolean(true);
     blocks_metadata["local_scalars"] = number(block_liveness.local_symbols.size());
     blocks_metadata["runtime_blocks"] = number(blocks.size());
-    blocks_metadata["assume_boundary"] = jsont::json_boolean(true);
+    blocks_metadata["maximum_instructions"] = number(max_block_instructions);
+    blocks_metadata["assume_boundary"] = jsont::json_boolean(false);
+    blocks_metadata["path_sensitive_assumptions"] = jsont::json_boolean(true);
+    blocks_metadata["nondet_assignment_events"] = jsont::json_boolean(true);
     result["scalar_blocks"] = std::move(blocks_metadata);
   }
   if(optimizations.array_blocks)

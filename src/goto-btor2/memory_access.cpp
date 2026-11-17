@@ -56,13 +56,21 @@ bool is_c_source_object(const symbolt &symbol, const namespacet &ns)
 }
 
 bool has_arbitrary_pointer_input(
-  const goto_programt &program, const namespacet &ns)
+  const goto_programt &program,
+  const namespacet &ns,
+  std::string *reason)
 {
   std::set<irep_idt> initializers;
   std::set<irep_idt> supplied_parameters;
   for(auto instruction = program.instructions.begin();
       instruction != program.instructions.end(); ++instruction)
   {
+    if(
+      instruction->is_assign() &&
+      instruction->source_location().get_bool("c2btor_parameter_binding") &&
+      instruction->assign_lhs().id() == ID_symbol)
+      supplied_parameters.insert(
+        to_symbol_expr(instruction->assign_lhs()).get_identifier());
     if(!instruction->is_decl())
       continue;
     const auto &id = instruction->decl_symbol().get_identifier();
@@ -75,30 +83,37 @@ bool has_arbitrary_pointer_input(
        to_symbol_expr(next->assign_lhs()).get_identifier() == id)
       supplied_parameters.insert(id);
   }
-  const auto arbitrary = [&](const auto &self, const exprt &e) -> bool {
+  const auto arbitrary = [&](const auto &self, const exprt &e) -> bool
+  {
+    const auto unknown = [&]()
+    {
+      if(reason)
+        *reason = e.pretty();
+      return true;
+    };
     if(e.id() == ID_side_effect && e.get(ID_statement) == ID_nondet &&
        contains_pointer(e.type(), ns))
-      return true;
+      return unknown();
     const auto &type = follow_tag_type(e.type(), ns);
     if(type.id() == ID_pointer)
     {
       if(e.id() == ID_constant &&
          !to_constant_expr(e).is_null_pointer())
-        return true;
+        return unknown();
       if(e.id() == ID_typecast)
       {
         const auto &operand = to_typecast_expr(e).op();
         const auto &source_type = follow_tag_type(operand.type(), ns);
         if(source_type.id() != ID_pointer && source_type.id() != ID_array &&
            !(operand.is_constant() && to_constant_expr(operand).is_zero()))
-          return true;
+          return unknown();
       }
       // A pointer representation read from memory may have been supplied
       // through byte operations or an aggregate input.
       if(e.id() == ID_dereference || e.id() == ID_member || e.id() == ID_index ||
          e.id() == ID_byte_extract_little_endian ||
          e.id() == ID_byte_extract_big_endian)
-        return true;
+        return unknown();
     }
     if(e.id() == ID_symbol)
     {
@@ -108,7 +123,7 @@ bool has_arbitrary_pointer_input(
       {
         if(symbol->is_parameter && !supplied_parameters.count(id) &&
            contains_pointer(symbol->type, ns))
-          return true;
+          return unknown();
         if(symbol->is_static_lifetime && initializers.insert(id).second &&
            symbol->value.is_not_nil() && self(self, symbol->value))
           return true;
@@ -149,7 +164,9 @@ memory_accesst::memory_accesst(
   bool enable_logical_arrays)
   : heap(b, ns, budget, array_encoding),
     logical_arrays(b, e, ns, array_encoding, enable_logical_arrays),
-    b(b), expressions(e), ns(ns), log(log)
+    b(b), expressions(e), ns(ns), log(log),
+    pointer_tag_pruning(array_encoding.pointer_tag_pruning &&
+                        array_encoding.object_memory)
 {
 }
 void memory_accesst::error(const std::string &message)
@@ -273,7 +290,12 @@ void memory_accesst::collect(const goto_programt &program)
   if(failed)
     return;
   heap.reserved_root_ids = logical_arrays.symbols();
-  promote_unaddressed_objects = has_arbitrary_pointer_input(program, ns);
+  std::string pointer_reason;
+  promote_unaddressed_objects =
+    has_arbitrary_pointer_input(program, ns, &pointer_reason);
+  if(promote_unaddressed_objects)
+    log.debug() << "Open pointer storage universe: " << pointer_reason
+                << messaget::eom;
   for(const auto &ins : program.instructions)
   {
     collect_expr(ins.code());
@@ -344,6 +366,8 @@ void memory_accesst::collect(const goto_programt &program)
       object->second.recurrent |= !declared.insert(object->first).second ||
         sizes[components[node]] > 1 || cfg[node].out.count(node) != 0;
     }
+    const auto observations =
+      automatic_lifetime_observations(program, ns, memory_objects);
     for(auto &entry : heap.objects)
       if(entry.second.recurrent)
       {
@@ -354,8 +378,11 @@ void memory_accesst::collect(const goto_programt &program)
           symbol.type.get_bool("C_c2btor_copy_snapshot");
         entry.second.reuse_certified =
           ((size && *size >= 0) || heap.supports_runtime_object_reset()) &&
-          automatic_object_reuse_is_safe(
-            program, ns, entry.first, memory_objects, internal_snapshot);
+          (automatic_object_reuse_is_safe(
+             program, ns, entry.first, memory_objects, internal_snapshot,
+             &observations) ||
+           automatic_object_is_overwritten_before_use(
+             program, ns, entry.first, observations));
       }
   }
   heap.plan_capacity(program);
@@ -363,6 +390,36 @@ void memory_accesst::collect(const goto_programt &program)
     error(heap.failure_reason);
   else if(heap.uses_wide_pointer_offsets())
     validate_wide_pointer_representation(program);
+  const bool refine_capacities = heap.can_refine_allocation_capacities();
+  if((pointer_tag_pruning || refine_capacities) && heap.has_dynamic_allocations &&
+     !failed)
+  {
+    // Automatic recurrent identities require a separate event-count proof.
+    // Declining this optimization leaves the converter's existing behavior.
+    const bool recurrent = std::any_of(
+      heap.objects.begin(), heap.objects.end(),
+      [](const auto &entry) { return entry.second.recurrent; });
+    if(recurrent)
+    {
+      if(pointer_tag_pruning)
+        pointer_tag_facts.reason = "automatic recurrent lifetime";
+    }
+    else
+    {
+      std::map<irep_idt, unsigned> tags;
+      for(const auto &entry : heap.objects)
+        tags.emplace(entry.first, entry.second.tag);
+      auto facts = infer_memory_pointer_tags(
+        program, ns, static_cast<unsigned>(heap.static_identity_count()) + 3,
+        tags);
+      if(refine_capacities)
+        heap.refine_allocation_capacities(facts);
+      if(pointer_tag_pruning)
+        pointer_tag_facts = std::move(facts);
+    }
+  }
+  else if(pointer_tag_pruning && !heap.has_dynamic_allocations)
+    pointer_tag_facts.reason = "no dynamic allocations";
 }
 
 bool memory_accesst::check_wide_pointer_expression(const exprt &e)
@@ -497,6 +554,7 @@ bool memory_accesst::owns_lvalue(const exprt &e) const
 void memory_accesst::create_states()
 {
   heap.create_states();
+  log.debug() << "BTOR2 object backings created" << messaget::eom;
   if(heap.failed)
     error(
       heap.failure_reason.empty() ? "object identity capacity exceeded"
@@ -504,6 +562,7 @@ void memory_accesst::create_states()
   if(!failed)
   {
     logical_arrays.create_states();
+    log.debug() << "BTOR2 logical backings created" << messaget::eom;
     check_logical_arrays();
   }
 }
@@ -540,6 +599,27 @@ void memory_accesst::begin(unsigned pc, btor2_nid_t guard)
   logical_arrays.begin(pc, guard);
   check_logical_arrays();
 }
+void memory_accesst::begin_instruction(const goto_programt::instructiont &instruction)
+{
+  heap.clear_instruction_tag_hints();
+  if(!pointer_tag_facts.enabled)
+    return;
+  const auto found = pointer_tag_facts.before.find(&instruction);
+  if(found != pointer_tag_facts.before.end())
+    for(const auto &entry : found->second)
+    {
+      // lookup_symbol returns the current LBE binding without evaluating an
+      // address, memory operand or side effect, or adding a phantom event.
+      if(owns_symbol(entry.first))
+        continue;
+      const auto node = expressions.lookup_symbol(entry.first);
+      if(node)
+        heap.hint_instruction_pointer(*node, entry.second);
+    }
+  const auto allocation = pointer_tag_facts.allocations.find(&instruction);
+  if(allocation != pointer_tag_facts.allocations.end())
+    heap.hint_instruction_allocation(allocation->second);
+}
 void memory_accesst::end()
 {
   heap.end();
@@ -555,6 +635,17 @@ void memory_accesst::finish()
 json_objectt memory_accesst::metadata() const
 {
   auto result = heap.metadata();
+  json_objectt pointer_tags;
+  pointer_tags["requested"] = jsont::json_boolean(pointer_tag_pruning);
+  pointer_tags["enabled"] = jsont::json_boolean(pointer_tag_facts.enabled);
+  pointer_tags["tracking_limit_reached"] =
+    jsont::json_boolean(pointer_tag_facts.tracking_limit_reached);
+  pointer_tags["instruction_count"] =
+    json_numbert(std::to_string(pointer_tag_facts.before.size()));
+  pointer_tags["allocation_count"] =
+    json_numbert(std::to_string(pointer_tag_facts.allocations.size()));
+  pointer_tags["reason"] = json_stringt(pointer_tag_facts.reason);
+  result["pointer_tag_analysis"] = std::move(pointer_tags);
   auto logical = logical_arrays.metadata();
   if(!logical.empty())
     result["logical_arrays"] = std::move(logical);
@@ -637,6 +728,76 @@ btor2_nid_t memory_accesst::address(const exprt &e)
     return add_bytes(address(to_binary_expr(e).op0()), to_binary_expr(e).op1());
   error("cannot normalize lvalue " + e.id_string());
   return 0;
+}
+
+std::optional<unsigned> memory_accesst::bit_field_offset(const exprt &e) const
+{
+  if(e.id() != ID_member)
+    return {};
+  const auto &member = to_member_expr(e);
+  const auto compound = follow_tag_type(member.compound().type(), ns);
+  if(compound.id() == ID_union)
+    return 0;
+  if(compound.id() != ID_struct)
+    return {};
+  const auto offset = member_offset_bits(
+    to_struct_type(compound), member.get_component_name(), ns);
+  if(!offset || *offset < 0)
+    return {};
+  return numeric_cast_v<unsigned>(*offset % heap.byte_bits);
+}
+
+btor2_nid_t memory_accesst::load_bit_field(
+  btor2_nid_t pointer,
+  unsigned width,
+  unsigned offset)
+{
+  const unsigned bits =
+    ((offset + width + heap.byte_bits - 1) / heap.byte_bits) * heap.byte_bits;
+  const unsigned low =
+    config.ansi_c.endianness == configt::ansi_ct::endiannesst::IS_BIG_ENDIAN
+      ? bits - offset - width
+      : offset;
+  const auto value = heap.load(pointer, bits);
+  return b.slice(
+    b.get_or_create_bitvec_sort(width), value, low + width - 1, low);
+}
+
+bool memory_accesst::store_bit_field(
+  btor2_nid_t pointer,
+  const typet &type,
+  const exprt &rhs,
+  unsigned offset,
+  btor2_nid_t *assigned_value)
+{
+  if(!pointer)
+    return false;
+  const unsigned width = to_c_bit_field_type(type).get_width();
+  if(!width)
+    return false;
+  const auto value =
+    expressions.convert(typecast_exprt::conditional_cast(rhs, type));
+  if(!value)
+    return false;
+  if(assigned_value)
+    *assigned_value = value;
+  const unsigned bits =
+    ((offset + width + heap.byte_bits - 1) / heap.byte_bits) * heap.byte_bits;
+  const unsigned low =
+    config.ansi_c.endianness == configt::ansi_ct::endiannesst::IS_BIG_ENDIAN
+      ? bits - offset - width
+      : offset;
+  const auto sort = b.get_or_create_bitvec_sort(bits);
+  const auto mask = b.constd(sort, ((mp_integer(1) << width) - 1) << low);
+  const auto old = heap.load(pointer, bits);
+  const auto extended =
+    bits == width ? value : b.uext(sort, value, bits - width);
+  const auto changed = b.lor(
+    sort,
+    b.land(sort, old, b.lnot(sort, mask)),
+    b.sll(sort, extended, b.constd(sort, low)));
+  heap.store(pointer, changed, bits);
+  return true;
 }
 
 std::optional<btor2_nid_t> memory_accesst::convert(const exprt &e)
@@ -889,7 +1050,11 @@ std::optional<btor2_nid_t> memory_accesst::convert(const exprt &e)
     const auto type = follow_tag_type(e.type(), ns);
     if(type.id() == ID_c_bit_field)
     {
-      error("bitfield byte access");
+      const auto offset = bit_field_offset(e);
+      const auto p = address(e);
+      if(offset && p && *width)
+        return load_bit_field(p, *width, *offset);
+      error("bitfield needs a known member layout");
       return 0;
     }
     auto p = address(e);
@@ -903,7 +1068,8 @@ bool memory_accesst::assign_at(
   const typet &raw_type,
   const exprt &rhs,
   bool zero_initialized,
-  std::optional<initial_lvaluet> initial_location)
+  std::optional<initial_lvaluet> initial_location,
+  btor2_nid_t *assigned_value)
 {
   if(!p)
     return false;
@@ -962,6 +1128,25 @@ bool memory_accesst::assign_at(
     (type.id() == ID_signedbv || type.id() == ID_unsignedbv ||
      type.id() == ID_c_bool) && rhs.is_zero())
     return true;
+  if(zero_initialized && type.id() == ID_union && rhs.id() == ID_union)
+  {
+    // activate() zeroed the entire static union, including its tail padding.
+    // Every selected member begins at offset zero; initialize that member
+    // recursively so nested records/unions retain their ABI byte layout.
+    const auto &value = to_union_expr(rhs);
+    const auto &components = to_union_type(type).components();
+    const auto member = std::find_if(
+      components.begin(), components.end(), [&](const auto &component) {
+        return component.get_name() == value.get_component_name();
+      });
+    if(member == components.end())
+    {
+      error("unknown static union initializer member");
+      return false;
+    }
+    return assign_at(
+      p, member->type(), value.op(), true, initial_location);
+  }
   if(type.id() == ID_struct)
   {
     const auto &structure = to_struct_type(type);
@@ -988,6 +1173,18 @@ bool memory_accesst::assign_at(
       if(rhs.id() == ID_struct && operand < rhs.operands().size())
         value = rhs.operands()[operand];
       auto q = add_bytes(p, from_integer(*off, size_type()));
+      if(field.type().id() == ID_c_bit_field)
+      {
+        const auto bits = member_offset_bits(structure, field.get_name(), ns);
+        if(
+          !bits || !store_bit_field(
+                     q,
+                     field.type(),
+                     value,
+                     numeric_cast_v<unsigned>(*bits % heap.byte_bits)))
+          return false;
+        continue;
+      }
       auto child_location = initial_location;
       if(child_location)
         child_location->offset += *off;
@@ -1056,20 +1253,36 @@ bool memory_accesst::assign_at(
     expressions.convert(typecast_exprt::conditional_cast(rhs, raw_type));
   if(!value)
     return false;
+  if(assigned_value)
+    *assigned_value = value;
   if(!initial_location || !heap.try_initialize_store(
        initial_location->tag, initial_location->offset, value, *width))
     heap.store(p, value, *width);
   return true;
 }
-bool memory_accesst::assign(const exprt &lhs, const exprt &rhs)
+bool memory_accesst::assign(
+  const exprt &lhs, const exprt &rhs, btor2_nid_t *assigned_value)
 {
-  const auto logical = logical_arrays.assign(lhs, rhs);
+  if(assigned_value)
+    *assigned_value = 0;
+  const auto logical = assigned_value
+    ? logical_arrays.assign(lhs, rhs, *assigned_value)
+    : logical_arrays.assign(lhs, rhs);
   check_logical_arrays();
   if(logical || logical_arrays.failed)
     return true;
   if(!owns_lvalue(lhs))
     return false;
-  if(!assign_at(address(lhs), lhs.type(), rhs))
+  if(lhs.type().id() == ID_c_bit_field)
+  {
+    const auto offset = bit_field_offset(lhs);
+    if(
+      !offset ||
+      !store_bit_field(address(lhs), lhs.type(), rhs, *offset, assigned_value))
+      error("bitfield assignment needs a known member layout");
+    return true;
+  }
+  if(!assign_at(address(lhs), lhs.type(), rhs, false, {}, assigned_value))
     error("assignment could not be lowered");
   return true;
 }

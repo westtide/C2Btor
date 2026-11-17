@@ -67,7 +67,9 @@ void heap_modelt::create_object_states()
                         leaf.id() == ID_fixedbv || leaf.id() == ID_pointer ||
                         leaf.id() == ID_c_enum;
     const auto element_bytes = symbolic_capacity
-                                 ? (symbolic_cells.word64 ? 8u : 1u)
+                                 ? (symbolic_cells.cell_bytes
+                                      ? symbolic_cells.cell_bytes
+                                      : 1u)
                                  : requested_cell_bytes
                                      ? requested_cell_bytes
                                      : storage_element_bytes(type);
@@ -76,8 +78,8 @@ void heap_modelt::create_object_states()
                             : std::max<std::size_t>(
                                 1, (count + element_bytes - 1) / element_bytes);
     unsigned index_bits = offset_bits;
-    if(symbolic_capacity && element_bytes == 8)
-      index_bits -= 3;
+    if(symbolic_capacity && element_bytes > 1)
+      index_bits -= element_bytes == 8 ? 3u : 2u;
     if(!symbolic_capacity)
     {
       index_bits = 0;
@@ -185,7 +187,8 @@ void heap_modelt::create_object_states()
       // One packed backing, regardless of the allocation's typed views.
       // Logical size and capacity remain in bytes; rounded tail lanes are
       // inaccessible. Character aliases use local_read/local_write below.
-      append(first_heap_tag + i, capacity, typet{}, cell_bytes);
+      append(
+        first_heap_tag + i, allocation_capacity_for_slot(i), typet{}, cell_bytes);
       if(failed)
         return;
     }
@@ -685,10 +688,12 @@ btor2_nid_t heap_modelt::load_array_word(btor2_nid_t p, unsigned bytes)
       b.eq(bool_sort, tag(p), b.constd(tag_sort, object.tag)),
       local_capacity_guard(object, off, bytes));
     btor2_nid_t value = 0;
-    if(object.symbolic_capacity && symbolic_cells.word64 && bytes == 8)
+    if(object.symbolic_capacity && symbolic_cells.cell_bytes &&
+       bytes == symbolic_cells.cell_bytes)
     {
+      const unsigned shift = bytes == 8 ? 3u : 2u;
       const auto index = b.slice(
-        object.index_sort, off, object.index_bits + 2, 3);
+        object.index_sort, off, object.index_bits + shift - 1, shift);
       value = b.read(word_sort, object.fields[0], index);
     }
     else if(
@@ -736,10 +741,12 @@ void heap_modelt::store_array_word(btor2_nid_t p, btor2_nid_t value, unsigned by
       local_capacity_guard(object, off, bytes)));
     auto &data = update(object.fields[0]);
     auto changed = data.local;
-    if(object.symbolic_capacity && symbolic_cells.word64 && bytes == 8)
+    if(object.symbolic_capacity && symbolic_cells.cell_bytes &&
+       bytes == symbolic_cells.cell_bytes)
     {
+      const unsigned shift = bytes == 8 ? 3u : 2u;
       const auto index = b.slice(
-        object.index_sort, off, object.index_bits + 2, 3);
+        object.index_sort, off, object.index_bits + shift - 1, shift);
       changed = b.write(data.sort, changed, index, value);
     }
     else if(

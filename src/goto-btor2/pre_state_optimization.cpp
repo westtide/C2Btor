@@ -19,14 +19,55 @@
 #include "btor2_type_utils.h"
 #include "memory_access.h"
 
+#include <algorithm>
 #include <deque>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace
 {
 using symbol_sett = std::set<irep_idt>;
-using factst = std::map<irep_idt, exprt>;
+struct scalar_factt
+{
+  std::set<exprt> values;
+  bool equal;
+
+  bool operator!=(const scalar_factt &other) const
+  {
+    return equal != other.equal || values != other.values;
+  }
+};
+
+struct guard_factt
+{
+  irep_idt connective;
+  std::set<exprt> terms;
+  symbol_sett dependencies;
+
+  bool operator==(const guard_factt &other) const
+  {
+    return connective == other.connective && terms == other.terms;
+  }
+};
+
+struct factst
+{
+  std::map<irep_idt, scalar_factt> scalars;
+  std::vector<guard_factt> guards;
+
+  void forget(const irep_idt &symbol)
+  {
+    scalars.erase(symbol);
+    guards.erase(
+      std::remove_if(guards.begin(), guards.end(), [&](const guard_factt &fact) {
+        return fact.dependencies.count(symbol) != 0;
+      }),
+      guards.end());
+  }
+};
 
 bool qualified(const typet &type)
 {
@@ -231,6 +272,132 @@ bool pure_expression(const exprt &expr, const namespacet &ns)
   return true;
 }
 
+// This larger whitelist is only for propagating integer facts. It must not
+// make floating-point assignments eligible for dead-storage projection: an
+// unsupported format or operation must still reach the expression converter.
+bool propagation_expression(const exprt &expr, const namespacet &ns)
+{
+  if(pure_expression(expr, ns))
+    return true;
+  const auto type = follow_tag_type(expr.type(), ns);
+  if(
+    qualified_storage_type(expr.type(), ns) || !is_btor2_block_value_type(type))
+    return false;
+  const auto floating = [&](const exprt &value)
+  {
+    const auto operand_type = follow_tag_type(value.type(), ns);
+    return operand_type.id() == ID_floatbv &&
+           is_btor2_block_value_type(operand_type);
+  };
+  const auto integral = [&](const exprt &value)
+  { return integer(follow_tag_type(value.type(), ns)); };
+  if(expr.id() == ID_symbol)
+  {
+    const symbolt *symbol = nullptr;
+    return !ns.lookup(to_symbol_expr(expr).get_identifier(), symbol) &&
+           symbol && !symbol->is_type && floating(expr) &&
+           !qualified_storage_type(symbol->type, ns) &&
+           (!symbol->is_static_lifetime || symbol->value.is_nil() ||
+            literal_initializer(symbol->value));
+  }
+  if(expr.is_constant())
+    return floating(expr);
+  if(expr.id() == ID_side_effect)
+    return expr.get(ID_statement) == ID_nondet && floating(expr) &&
+           expr.operands().empty();
+
+  const auto &ops = expr.operands();
+  const auto arity = ops.size();
+  bool shape = false;
+  if(expr.id() == ID_if)
+    shape = arity == 3 && integral(ops[0]) && ops[1].type() == expr.type() &&
+            ops[2].type() == expr.type();
+  else if(
+    expr.id() == ID_floatbv_plus || expr.id() == ID_floatbv_minus ||
+    expr.id() == ID_floatbv_mult || expr.id() == ID_floatbv_div)
+    shape = arity == 3 && floating(expr) && ops[0].type() == expr.type() &&
+            ops[1].type() == expr.type() && integral(ops[2]);
+  else if(expr.id() == ID_floatbv_typecast)
+    shape = arity == 2 && integral(ops[1]) &&
+            (floating(expr) || floating(ops[0])) &&
+            is_btor2_block_value_type(follow_tag_type(ops[0].type(), ns));
+  else if(expr.id() == ID_floatbv_round_to_integral)
+    shape = arity == 2 && floating(expr) && ops[0].type() == expr.type() &&
+            integral(ops[1]);
+  else if(expr.id() == "c2btor_sqrt" || expr.id() == "c2btor_fma")
+  {
+    shape = arity == (expr.id() == "c2btor_sqrt" ? 2 : 4) && floating(expr);
+    if(shape)
+    {
+      shape = integral(ops.back());
+      for(std::size_t i = 0; i + 1 < arity; ++i)
+        shape &= ops[i].type() == expr.type();
+    }
+  }
+  else if(expr.id() == "c2btor_remainder" || expr.id() == "c2btor_fmod")
+    shape = arity == 2 && floating(expr) && ops[0].type() == expr.type() &&
+            ops[1].type() == expr.type();
+  else if(
+    expr.id() == ID_unary_minus || expr.id() == ID_unary_plus ||
+    expr.id() == ID_abs)
+    shape = arity == 1 && floating(expr) && ops[0].type() == expr.type();
+  else if(
+    expr.id() == ID_isnan || expr.id() == ID_isinf ||
+    expr.id() == ID_isfinite || expr.id() == ID_isnormal)
+    shape = arity == 1 && integral(expr) && floating(ops[0]);
+  else if(
+    expr.id() == ID_equal || expr.id() == ID_notequal || expr.id() == ID_lt ||
+    expr.id() == ID_le || expr.id() == ID_gt || expr.id() == ID_ge ||
+    expr.id() == ID_ieee_float_equal || expr.id() == ID_ieee_float_notequal)
+    shape = arity == 2 && integral(expr) &&
+            ((floating(ops[0]) && ops[0].type() == ops[1].type()) ||
+             (integral(ops[0]) && integral(ops[1]) &&
+              expr.id() != ID_ieee_float_equal &&
+              expr.id() != ID_ieee_float_notequal));
+  else if(expr.id() == ID_typecast)
+    shape = arity == 1 &&
+            is_btor2_block_value_type(follow_tag_type(ops[0].type(), ns));
+  else
+  {
+    static const symbol_sett unary{ID_bitnot, ID_not};
+    static const symbol_sett binary{
+      ID_minus, ID_div, ID_mod, ID_shl, ID_lshr, ID_ashr, ID_implies};
+    static const symbol_sett variadic{
+      ID_plus, ID_mult, ID_bitand, ID_bitor, ID_bitxor, ID_and, ID_or, ID_xor};
+    shape = integral(expr) && (unary.count(expr.id()) ? arity == 1
+                               : binary.count(expr.id())
+                                 ? arity == 2
+                                 : variadic.count(expr.id()) && arity >= 2);
+    for(const auto &operand : ops)
+      shape &= integral(operand);
+  }
+  if(!shape)
+    return false;
+  for(const auto &operand : ops)
+    if(!propagation_expression(operand, ns))
+      return false;
+  return true;
+}
+
+bool contains_floating_point(const exprt &expr)
+{
+  if(expr.type().id() == ID_floatbv)
+    return true;
+  for(const auto &operand : expr.operands())
+    if(contains_floating_point(operand))
+      return true;
+  return false;
+}
+
+bool explicit_rounding_mode(const exprt &expr)
+{
+  return expr.id() == ID_floatbv_plus || expr.id() == ID_floatbv_minus ||
+         expr.id() == ID_floatbv_mult || expr.id() == ID_floatbv_div ||
+         expr.id() == ID_floatbv_typecast ||
+         expr.id() == ID_floatbv_round_to_integral ||
+         expr.id() == "c2btor_sqrt" || expr.id() == "c2btor_fma";
+}
+
 bool type_has_side_effect(const irept &irep)
 {
   if(irep.id() == ID_side_effect)
@@ -305,60 +472,203 @@ exprt evaluate_constant_binary(exprt expr, const namespacet &ns)
     expr.type());
 }
 
+// Return the symbol/constant operands in that order for exact comparisons.
+std::optional<std::pair<irep_idt, exprt>>
+constant_comparison(
+  const exprt &expr,
+  const namespacet &ns,
+  bool ordered = false)
+{
+  const auto &op = expr.id();
+  if(
+    op != ID_equal && op != ID_notequal &&
+    !(ordered && (op == ID_lt || op == ID_le || op == ID_gt || op == ID_ge)))
+    return {};
+  const auto &comparison = to_binary_expr(expr);
+  const auto &lhs = comparison.op0();
+  const auto &rhs = comparison.op1();
+  const auto &symbol = lhs.is_constant() ? rhs : lhs;
+  const auto &value = lhs.is_constant() ? lhs : rhs;
+  if(
+    value.is_constant() && symbol.type() == value.type() &&
+    scalar_symbol(symbol, ns))
+    return std::make_pair(to_symbol_expr(symbol).get_identifier(), value);
+  return {};
+}
+
+// Only stable integer predicates qualify. In particular, a syntactically
+// repeated nondet read can differ, even with identical expression trees.
+bool stable_guard(const exprt &expr, const namespacet &ns)
+{
+  const auto &op = expr.id();
+  if(op == ID_symbol)
+    return scalar_symbol(expr, ns);
+  if(op == ID_constant)
+    return integer(expr.type());
+  if(
+    op != ID_and && op != ID_or && op != ID_not && op != ID_equal &&
+    op != ID_notequal && op != ID_lt && op != ID_le && op != ID_gt && op != ID_ge)
+    return false;
+  return std::all_of(
+    expr.operands().begin(), expr.operands().end(),
+    [&](const exprt &operand) { return stable_guard(operand, ns); });
+}
+
+// Limit implication checks to small associative Boolean trees.
+bool collect_guard_terms(
+  const exprt &expr,
+  const irep_idt &connective,
+  std::set<exprt> &terms)
+{
+  constexpr std::size_t maximum_terms = 16;
+  if(expr.id() == connective)
+    return std::all_of(
+      expr.operands().begin(), expr.operands().end(), [&](const exprt &operand) {
+        return collect_guard_terms(operand, connective, terms);
+      });
+  terms.insert(expr);
+  return terms.size() <= maximum_terms;
+}
+
+exprt fold_reused_guard(
+  const exprt &expr,
+  const factst &facts,
+  const namespacet &ns)
+{
+  const auto &id = expr.id();
+  if(facts.guards.empty() || (id != ID_and && id != ID_or))
+    return expr;
+  std::set<exprt> terms;
+  if(!collect_guard_terms(expr, id, terms))
+    return expr;
+  for(const auto &fact : facts.guards)
+    if(
+      fact.connective == id &&
+      std::includes(
+        terms.begin(), terms.end(), fact.terms.begin(), fact.terms.end()) &&
+      stable_guard(expr, ns))
+      return id == ID_and ? exprt(false_exprt()) : exprt(true_exprt());
+  return expr;
+}
+
 exprt evaluate(const exprt &expr, const factst &facts, const namespacet &ns)
 {
-  // Only scalar integer expressions are constant propagated. In particular,
-  // replacing an address operand with the value of its object is forbidden.
-  if(!integer(follow_tag_type(expr.type(), ns)) || !pure_expression(expr, ns))
+  // Only integer values are facts. Pure IEEE trees may expose integer inputs,
+  // including explicit rounding modes, but are never algebraically simplified.
+  // In particular, replacing an address operand with its object is forbidden.
+  if(
+    !is_btor2_block_value_type(follow_tag_type(expr.type(), ns)) ||
+    !propagation_expression(expr, ns))
     return expr;
   if(expr.id() == ID_side_effect)
     return expr;
   if(expr.id() == ID_symbol)
   {
-    const auto found = facts.find(to_symbol_expr(expr).get_identifier());
-    if(found == facts.end())
+    const auto found = facts.scalars.find(to_symbol_expr(expr).get_identifier());
+    if(
+      found == facts.scalars.end() || !found->second.equal ||
+      found->second.values.size() != 1)
       return expr;
     // The declared target type governs both arithmetic wrap and truncation.
-    return found->second.type() == expr.type()
-             ? found->second
-             : simplify_expr(typecast_exprt(found->second, expr.type()), ns);
+    const auto &value = *found->second.values.begin();
+    return value.type() == expr.type()
+             ? value
+             : simplify_expr(typecast_exprt(value, expr.type()), ns);
   }
   if(expr.id() == ID_member || expr.id() == ID_index)
     return expr;
+  const auto reused = fold_reused_guard(expr, facts, ns);
+  if(reused.is_constant())
+    return reused;
   exprt result = expr;
   for(auto &operand : result.operands())
     operand = evaluate(operand, facts, ns);
+  if(explicit_rounding_mode(result) && !expr.operands().back().is_constant())
+  {
+    const auto value = numeric_cast<mp_integer>(result.operands().back());
+    // A dynamic invalid mode has fresh unspecified rounding choices. A
+    // literal invalid mode is rejected by the converter instead, so retain
+    // the original dynamic operand rather than changing those semantics.
+    if(value.has_value() && (*value < 0 || *value > 4))
+      result.operands().back() = expr.operands().back();
+  }
+  if(const auto comparison = constant_comparison(result, ns, true))
+  {
+    const auto known = facts.scalars.find(comparison->first);
+    if(known != facts.scalars.end())
+    {
+      const auto &fact = known->second;
+      const bool equality = result.id() == ID_equal || result.id() == ID_notequal;
+      if(!fact.equal && equality && fact.values.count(comparison->second))
+        return result.id() == ID_equal ? exprt(false_exprt()) : exprt(true_exprt());
+      if(
+        fact.equal && fact.values.size() > 1 &&
+        fact.values.begin()->type() == comparison->second.type())
+      {
+        const auto index = result.operands()[0].id() == ID_symbol ? 0 : 1;
+        exprt common = nil_exprt();
+        for(const auto &value : fact.values)
+        {
+          auto instance = result;
+          instance.operands()[index] = value;
+          const auto folded = simplify_expr(instance, ns);
+          if(!folded.is_constant() || (common.is_not_nil() && folded != common))
+            return result;
+          common = folded;
+        }
+        return common;
+      }
+    }
+  }
+  if(contains_floating_point(result))
+    return result;
   if(division_or_shift(result))
     return evaluate_constant_binary(std::move(result), ns);
   if(contains_unsimplified_arithmetic(result))
     return result;
-  return simplify_expr(result, ns);
+  return fold_reused_guard(simplify_expr(result, ns), facts, ns);
 }
 
 void transfer(
   const goto_programt::instructiont &ins,
   factst &facts,
-  const namespacet &ns)
+  const namespacet &ns,
+  bool finite_sets)
 {
   if(ins.is_assign())
   {
     const auto &lhs = ins.assign_lhs();
     const auto rhs = evaluate(ins.assign_rhs(), facts, ns);
     const auto &root = root_object(lhs);
-    bool known_lvalue = root.id() == ID_symbol && !qualified(lhs.type());
+    bool known_lvalue = root.id() == ID_symbol && !qualified(lhs.type()) &&
+                        propagation_expression(root, ns);
     for(const exprt *view = &lhs; view != &root; view = &view->operands()[0])
       known_lvalue &=
         !qualified(view->type()) &&
         (view->id() != ID_index ||
          (follow_tag_type(view->operands()[0].type(), ns).id() == ID_array &&
           pure_expression(to_index_expr(*view).index(), ns)));
-    if(!known_lvalue || !pure_expression(ins.assign_rhs(), ns))
+    if(!known_lvalue || !propagation_expression(ins.assign_rhs(), ns))
     {
-      facts.clear();
+      facts = {};
       return;
     }
     const auto id = to_symbol_expr(root).get_identifier();
-    facts.erase(id);
+    std::optional<scalar_factt> copied;
+    if(
+      finite_sets && scalar_symbol(lhs, ns) && rhs.id() == ID_symbol &&
+      rhs.type() == lhs.type())
+    {
+      const auto source = facts.scalars.find(to_symbol_expr(rhs).get_identifier());
+      if(source != facts.scalars.end())
+        copied = source->second;
+    }
+    facts.forget(id);
+    if(copied)
+    {
+      facts.scalars.emplace(id, std::move(*copied));
+      return;
+    }
     if(
       scalar_symbol(lhs, ns) && rhs.is_constant() &&
       integer(follow_tag_type(rhs.type(), ns)))
@@ -367,21 +677,21 @@ void transfer(
                      ? rhs
                      : simplify_expr(typecast_exprt(rhs, lhs.type()), ns);
       if(value.is_constant())
-        facts.emplace(id, std::move(value));
+        facts.scalars.emplace(id, scalar_factt{{std::move(value)}, true});
     }
   }
   else if(ins.is_decl() || ins.is_dead())
   {
     const auto &symbol = ins.is_decl() ? ins.decl_symbol() : ins.dead_symbol();
     if(ins.is_decl() && type_has_side_effect(symbol.type()))
-      facts.clear();
+      facts = {};
     else
-      facts.erase(symbol.get_identifier());
+      facts.forget(symbol.get_identifier());
   }
   else if(ins.is_function_call() || ins.is_other() || ins.is_set_return_value())
-    facts.clear();
-  else if(ins.has_condition() && !pure_expression(ins.condition(), ns))
-    facts.clear();
+    facts = {};
+  else if(ins.has_condition() && !propagation_expression(ins.condition(), ns))
+    facts = {};
   // ASSERT is an observation, never a premise for constant propagation.
 }
 
@@ -492,16 +802,151 @@ bool pointer_identity_sensitive(
   return false;
 }
 
+// A true disjunction of equalities bounds one scalar. The false edge of
+// a conjunction of inequalities can express the same condition.
+bool collect_finite_choices(
+  const exprt &guard,
+  bool truth,
+  std::optional<irep_idt> &symbol,
+  std::set<exprt> &values,
+  const namespacet &ns)
+{
+  constexpr std::size_t maximum_choices = 8;
+  if(guard.id() == ID_not)
+    return collect_finite_choices(to_not_expr(guard).op(), !truth, symbol, values, ns);
+  if((guard.id() == ID_or && truth) || (guard.id() == ID_and && !truth))
+    return std::all_of(
+      guard.operands().begin(), guard.operands().end(), [&](const exprt &op) {
+        return collect_finite_choices(op, truth, symbol, values, ns);
+      });
+  if((guard.id() == ID_equal && truth) || (guard.id() == ID_notequal && !truth))
+  {
+    const auto comparison = constant_comparison(guard, ns);
+    if(
+      comparison && (!symbol || *symbol == comparison->first) &&
+      (values.empty() || values.begin()->type() == comparison->second.type()))
+    {
+      symbol = comparison->first;
+      values.insert(comparison->second);
+      return values.size() <= maximum_choices;
+    }
+  }
+  return false;
+}
+
+void learn_guard_constants(
+  const exprt &guard,
+  bool truth,
+  factst &facts,
+  const namespacet &ns,
+  bool finite_sets)
+{
+  if(guard.id() == ID_not)
+    return learn_guard_constants(to_not_expr(guard).op(), !truth, facts, ns, finite_sets);
+  if((guard.id() == ID_and && truth) || (guard.id() == ID_or && !truth))
+  {
+    for(const auto &operand : guard.operands())
+      learn_guard_constants(operand, truth, facts, ns, finite_sets);
+    return;
+  }
+  if(guard.type().id() == ID_bool && scalar_symbol(guard, ns))
+  {
+    facts.scalars.emplace(
+      to_symbol_expr(guard).get_identifier(),
+      scalar_factt{{truth ? exprt(true_exprt()) : exprt(false_exprt())}, true});
+    return;
+  }
+
+  std::optional<irep_idt> symbol;
+  std::set<exprt> values;
+  bool equal = true;
+  if(const auto comparison = constant_comparison(guard, ns))
+  {
+    symbol = comparison->first;
+    values.insert(comparison->second);
+    equal = (guard.id() == ID_equal) == truth;
+  }
+  else if(!finite_sets || !collect_finite_choices(guard, truth, symbol, values, ns))
+    return;
+  if(!symbol || values.empty())
+    return;
+
+  const auto known = facts.scalars.find(*symbol);
+  if(known == facts.scalars.end() || (equal && !known->second.equal && !finite_sets))
+    facts.scalars.insert_or_assign(*symbol, scalar_factt{std::move(values), equal});
+  else if(finite_sets && (equal || known->second.equal))
+  {
+    const auto &previous = known->second.values;
+    if(previous.begin()->type() != values.begin()->type())
+      return;
+    std::set<exprt> refined;
+    const auto out = std::inserter(refined, refined.end());
+    if(equal && known->second.equal)
+      std::set_intersection(values.begin(), values.end(), previous.begin(), previous.end(), out);
+    else if(equal)
+      std::set_difference(values.begin(), values.end(), previous.begin(), previous.end(), out);
+    else
+      std::set_difference(previous.begin(), previous.end(), values.begin(), values.end(), out);
+    // Keep the previous overapproximation on a contradictory edge.
+    if(!refined.empty())
+      known->second = {std::move(refined), true};
+  }
+}
+
+void learn_reusable_guard(
+  const exprt &guard,
+  bool truth,
+  factst &facts,
+  const namespacet &ns)
+{
+  constexpr std::size_t maximum_guards = 8;
+  if(guard.id() == ID_not)
+    return learn_reusable_guard(to_not_expr(guard).op(), !truth, facts, ns);
+  const auto &id = guard.id();
+  if(!((id == ID_and && !truth) || (id == ID_or && truth)))
+    return;
+  guard_factt fact{id, {}, {}};
+  if(
+    !collect_guard_terms(guard, id, fact.terms) || !stable_guard(guard, ns) ||
+    std::find(facts.guards.begin(), facts.guards.end(), fact) != facts.guards.end())
+    return;
+  add_symbols(guard, fact.dependencies);
+  if(facts.guards.size() == maximum_guards)
+    facts.guards.erase(facts.guards.begin());
+  facts.guards.push_back(std::move(fact));
+}
+
 void propagate_constants(
   goto_programt &program,
   const namespacet &ns,
-  pre_state_optimization_reportt &report)
+  pre_state_optimization_reportt &report,
+  path_constant_modet mode)
 {
+  const bool reuse_guards = mode == path_constant_modet::GUARDS;
+  const bool finite_sets =
+    mode == path_constant_modet::FINITE_SETS || reuse_guards;
   using targett = goto_programt::targett;
   std::unordered_map<const goto_programt::instructiont *, factst> states;
   std::deque<targett> pending;
   auto entry = program.instructions.begin();
-  states.emplace(&*entry, factst{});
+  factst initial;
+  for(const auto &entry : ns.get_symbol_table().symbols)
+  {
+    const auto &symbol = entry.second;
+    if(
+      symbol.is_static_lifetime && symbol.value.is_constant() &&
+      integer(follow_tag_type(symbol.value.type(), ns)) &&
+      scalar_symbol(symbol.symbol_expr(), ns))
+    {
+      auto value = evaluate(
+        typecast_exprt::conditional_cast(symbol.value, symbol.type), {}, ns);
+      if(value.is_constant())
+        initial.scalars.emplace(symbol.name, scalar_factt{{std::move(value)}, true});
+    }
+  }
+  // Seed once at function entry. A back edge joins with this state normally;
+  // it must never reset a subsequently assigned static to its initializer.
+  states.emplace(&*entry, std::move(initial));
   pending.push_back(entry);
   while(!pending.empty())
   {
@@ -511,7 +956,7 @@ void propagate_constants(
     const auto guard = current->is_goto() || current->is_assume()
                          ? evaluate(current->condition(), after, ns)
                          : true_exprt();
-    transfer(*current, after, ns);
+    transfer(*current, after, ns, finite_sets);
     auto successors = program.get_successors(current);
     if(current->is_goto())
     {
@@ -524,26 +969,52 @@ void propagate_constants(
     }
     if(current->is_assume() && guard.is_false())
       successors.clear();
+    const bool refine =
+      mode != path_constant_modet::NONE && !guard.is_constant() &&
+      pure_expression(current->condition(), ns) &&
+      (current->is_assume() || current->targets.front() != std::next(current));
     for(const auto successor : successors)
     {
       if(successor == program.instructions.end())
         continue;
-      auto inserted = states.emplace(&*successor, after);
+      factst refined;
+      if(refine)
+      {
+        refined = after;
+        const bool truth =
+          current->is_assume() || successor == current->targets.front();
+        learn_guard_constants(guard, truth, refined, ns, finite_sets);
+        if(reuse_guards)
+          learn_reusable_guard(guard, truth, refined, ns);
+      }
+      const auto &incoming_facts = refine ? refined : after;
+      auto inserted = states.try_emplace(&*successor, incoming_facts);
       bool changed = inserted.second;
       if(!changed)
       {
         auto &joined = inserted.first->second;
-        for(auto it = joined.begin(); it != joined.end();)
+        for(auto it = joined.scalars.begin(); it != joined.scalars.end();)
         {
-          const auto incoming = after.find(it->first);
-          if(incoming == after.end() || incoming->second != it->second)
+          const auto incoming = incoming_facts.scalars.find(it->first);
+          if(
+            incoming == incoming_facts.scalars.end() ||
+            incoming->second != it->second)
           {
-            it = joined.erase(it);
+            it = joined.scalars.erase(it);
             changed = true;
           }
           else
             ++it;
         }
+        const auto &guards = incoming_facts.guards;
+        const auto retained_end = std::remove_if(
+          joined.guards.begin(),
+          joined.guards.end(),
+          [&](const guard_factt &fact) {
+            return std::find(guards.begin(), guards.end(), fact) == guards.end();
+          });
+        changed |= retained_end != joined.guards.end();
+        joined.guards.erase(retained_end, joined.guards.end());
       }
       if(changed)
         pending.push_back(successor);
@@ -562,6 +1033,16 @@ void propagate_constants(
       ++report.unreachable_instructions;
       continue;
     }
+    if(
+      finite_sets && std::any_of(
+        state->second.scalars.begin(),
+        state->second.scalars.end(),
+        [](const auto &entry) {
+          return entry.second.equal && entry.second.values.size() > 1;
+        }))
+      ++report.finite_domain_points;
+    if(!state->second.guards.empty())
+      ++report.reusable_guard_points;
     if(ins.is_assign())
     {
       auto rhs = evaluate(ins.assign_rhs(), state->second, ns);
@@ -807,7 +1288,11 @@ pre_state_memory_symbolst scan_pre_state_memory_symbols(
 }
 
 pre_state_optimization_reportt
-optimize_before_state(goto_programt &program, const namespacet &ns)
+optimize_before_state(
+  goto_programt &program,
+  const namespacet &ns,
+  path_constant_modet mode,
+  bool constant_propagation)
 {
   pre_state_optimization_reportt report;
   report.before = program.instructions.size();
@@ -815,7 +1300,8 @@ optimize_before_state(goto_programt &program, const namespacet &ns)
     report.skipped_reason = "pointer-identity-sensitive-program";
   else if(!program.instructions.empty() && can_optimize(program))
   {
-    propagate_constants(program, ns, report);
+    if(constant_propagation)
+      propagate_constants(program, ns, report, mode);
     const auto memory = scan_pre_state_memory_symbols(program, ns);
     project_storage(program, ns, memory, report);
   }

@@ -25,6 +25,7 @@ Author: Daniel Kroening, kroening@kroening.com
 #include "ansi_c_typecheck.h"
 #include "c_preprocess.h"
 #include "expr2c.h"
+#include "floating_library_constants.h"
 #include "type2name.h"
 
 std::set<std::string> ansi_c_languaget::extensions() const
@@ -187,8 +188,24 @@ bool ansi_c_languaget::typecheck(
   // in code stay consistent.
   adjust_tentative_array_definitions(new_symbol_table);
 
+  auto retained = keep;
+  auto environment = new_symbol_table.get_writeable("__CPROVER_rounding_mode");
+  for(const auto name : floating_library_constants)
+  {
+    const auto symbol = new_symbol_table.lookup(name);
+    if(environment && symbol && symbol->is_macro && symbol->value.is_constant())
+    {
+      const auto value = numeric_cast<mp_integer>(symbol->value);
+      if(value)
+      {
+        environment->location.set(
+          std::string("c2btor_library_") + name, integer2string(*value));
+        retained.insert(environment->name);
+      }
+    }
+  }
   remove_internal_symbols(
-    new_symbol_table, message_handler, keep_file_local, keep);
+    new_symbol_table, message_handler, keep_file_local, retained);
 
   if(linking(symbol_table, new_symbol_table, message_handler))
     return true;

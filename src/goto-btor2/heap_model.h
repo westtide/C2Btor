@@ -15,8 +15,11 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
+
+struct memory_pointer_tagst;
 
 /// Byte-addressed object storage. All views of an object share these states.
 /// Object identities are never reused. Storage/identity support is checked
@@ -65,9 +68,16 @@ public:
   }
   bool supports_runtime_object_reset() const { return array_encoding.object_memory; }
   void plan_capacity(const goto_programt &program);
+  bool can_refine_allocation_capacities() const;
+  void refine_allocation_capacities(const memory_pointer_tagst &);
   void create_states();
   void finish_initialization();
   void begin(unsigned pc, btor2_nid_t guard);
+  // CFG hints are valid only while lowering one source instruction. They are
+  // deliberately separate from unconditional immutable-term tag caches.
+  void clear_instruction_tag_hints();
+  void hint_instruction_pointer(btor2_nid_t, const std::set<unsigned> &);
+  void hint_instruction_allocation(const std::set<unsigned> &);
   void end();
   void finish();
   btor2_nid_t base(unsigned tag);
@@ -111,6 +121,8 @@ private:
   mp_integer object_capacity(const objectt &) const;
   unsigned storage_element_bytes(const typet &) const;
   std::size_t allocation_capacity() const;
+  std::size_t allocation_capacity_for_slot(unsigned slot) const;
+  std::vector<std::optional<std::size_t>> allocation_slot_capacities;
   struct packed_objectt
   {
     unsigned tag;
@@ -128,6 +140,7 @@ private:
   std::map<btor2_nid_t, btor2_nid_t> packed_indices;
   unsigned budget, storage_slots, first_heap_tag = 0;
   std::string storage_slots_policy = "allocation-budget";
+  btor2_nid_t allocation_overflow = 0;
   unsigned current_pc = 0;
   btor2_nid_t current_guard = 0;
   bool initializing = false;
@@ -167,6 +180,12 @@ private:
   // Absence means unknown: runtime pointer states always retain full dispatch.
   using tag_sett = std::set<mp_integer>;
   std::map<btor2_nid_t, tag_sett> pointer_tags, identity_tags;
+  std::map<btor2_nid_t, tag_sett> instruction_pointer_tags;
+  std::map<btor2_nid_t, tag_sett> instruction_identity_tags;
+  tag_sett instruction_allocation_tags;
+  std::size_t instruction_tag_bindings = 0, instruction_tag_scopes = 0;
+  mutable std::size_t instruction_dispatch_pruned = 0;
+  mutable std::size_t immutable_dispatch_pruned = 0;
   bool may_select_object(btor2_nid_t term, unsigned tag, bool pointer) const;
   btor2_nid_t byte_address(btor2_nid_t pointer, unsigned delta);
   void create_object_states();

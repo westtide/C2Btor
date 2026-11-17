@@ -24,8 +24,14 @@ void goto_to_btor2_convertert::process_assign(
     process_assign(loc, at_loc, assignment);
     return;
   }
-  if(memory.assign(lhs, rhs))
+  // Only source nondet returns need persistent memory-value observations.
+  // Observing ordinary stores would keep unrelated heap state in the model.
+  const auto observed = instruction.source_location().get_bool(
+    "c2btor_witness_value_root") ? &locations[loc].value_node : nullptr;
+  if(memory.assign(lhs, rhs, observed))
   {
+    if(locations[loc].value_node)
+      locations[loc].value_sort = expr_converter.convert_type(lhs.type());
     if(!instruction.source_location().get("c2btor_nondet_summary_group").empty())
       locations[loc].summary_input_node =
         memory.logical_arrays.last_nondet_input();

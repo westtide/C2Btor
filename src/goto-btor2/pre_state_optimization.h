@@ -4,6 +4,8 @@
 #ifndef CPROVER_GOTO_BTOR2_PRE_STATE_OPTIMIZATION_H
 #define CPROVER_GOTO_BTOR2_PRE_STATE_OPTIMIZATION_H
 
+#include "optimization_options.h"
+
 #include <util/irep.h>
 #include <util/source_location.h>
 
@@ -31,6 +33,8 @@ struct pre_state_optimization_reportt
   std::size_t before = 0, after = 0;
   std::size_t constants_replaced = 0, folded_guards = 0;
   std::size_t unreachable_instructions = 0;
+  std::size_t finite_domain_points = 0;
+  std::size_t reusable_guard_points = 0;
   std::size_t assignments = 0, declarations = 0, lifetimes = 0;
   std::size_t removed_objects = 0;
   // Without reserving the original object universe, removing even an unused
@@ -48,6 +52,10 @@ struct pre_state_optimization_reportt
 /// Pointer/string programs retain the original GOTO/storage universe until
 /// identity reservations can preserve their encoded numeric pointer values.
 pre_state_optimization_reportt
-optimize_before_state(goto_programt &, const namespacet &);
+optimize_before_state(
+  goto_programt &,
+  const namespacet &,
+  path_constant_modet mode = path_constant_modet::NONE,
+  bool constant_propagation = true);
 
 #endif

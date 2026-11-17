@@ -171,7 +171,7 @@ The first decisive result supplies the witness; other workers are stopped.
 Bounded WLBMC without a counterexample cannot establish Safe.
 In BenchExec, the 900 CPU-second allowance applies to the whole task process
 tree, shared by the workers. The wrapper also has a 900-second wall backstop.
-Safe witnesses retain the baseline invariant 1, not an exported Carat proof.
+Safe witnesses contain an empty invariant set, not an exported Carat proof.
 
 Report the version: ./c2btor-verify --version
 Run the included ILP32/LP64 Safe/Unsafe smoke checks: ./smoketest.sh

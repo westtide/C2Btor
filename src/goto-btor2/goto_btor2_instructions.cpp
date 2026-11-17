@@ -26,6 +26,7 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 /// - 其他: 仅生成 PC 递增（fall-through）
 
 #include "goto_btor2_converter.h"
+#include "goto_btor2.h"
 #include "btor2_type_utils.h"
 
 #include "btor2_builder.h"
@@ -114,6 +115,10 @@ void goto_to_btor2_convertert::process_instructions()
     const auto &block = blocks[location_to_block.at(loc)];
     if(block.front() != loc)
       continue;
+    if(loc % 100 == 0)
+      log.debug() << "BTOR2 instruction " << loc << "/" << location_order.size()
+                  << ": " << builder.get_node_count() << " nodes"
+                  << messaget::eom;
     if(block.size() > 1)
     {
       process_block(block);
@@ -129,6 +134,7 @@ void goto_to_btor2_convertert::process_instructions()
     info.pc_guard = at_loc;
     expr_converter.clear_caches();
     memory.begin(loc, at_loc);
+    memory.begin_instruction(instr);
 
     // 根据指令类型分派处理
     switch(instr.type())
@@ -249,6 +255,21 @@ void goto_to_btor2_convertert::process_instructions()
         add_pc_fallthrough(loc, at_loc);
         break;
       }
+      if(instr.get_other().get_statement() == "c2btor_printf_with_observed_io")
+      {
+        conversion_error(
+          "Unsupported printf: reachable code may observe I/O state or errno");
+        break;
+      }
+      if(
+        instr.get_other().get_statement() == ID_printf &&
+        instr.get_other().get_bool("c2btor_printf_state_unobserved") &&
+        !instr.get_other().operands().empty() &&
+        printf_format_has_no_writes(instr.get_other().operands().front()))
+      {
+        add_pc_fallthrough(loc, at_loc);
+        break;
+      }
       if(
         instr.get_other().get_statement() == ID_expression ||
         instr.get_other().get_statement() == ID_input ||
@@ -297,6 +318,12 @@ void goto_to_btor2_convertert::process_function_call(
   const goto_programt::instructiont &instr)
 {
   const exprt &function = instr.call_function();
+  if(function.id() == ID_symbol &&
+     to_symbol_expr(function).get_identifier() == "__VERIFIER_nondet_memory")
+  {
+    conversion_error("Unsupported unlowered __VERIFIER_nondet_memory call");
+    return;
+  }
   if(is_verifier_nondet_function(function))
   {
     const exprt &lhs = instr.call_lhs();
@@ -306,8 +333,11 @@ void goto_to_btor2_convertert::process_function_call(
       return;
     }
     if(memory.assign(
-         lhs, side_effect_expr_nondett(lhs.type(), instr.source_location())))
+         lhs, side_effect_expr_nondett(lhs.type(), instr.source_location()),
+         &locations[loc].value_node))
     {
+      if(locations[loc].value_node)
+        locations[loc].value_sort = expr_converter.convert_type(lhs.type());
       add_pc_fallthrough(loc, at_loc);
       return;
     }

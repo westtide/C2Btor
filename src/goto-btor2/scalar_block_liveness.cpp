@@ -62,8 +62,7 @@ bool scalar_symbol(const exprt &expression, const namespacet &ns)
   if(expression.id() != ID_symbol)
     return false;
   const auto type = follow_tag_type(expression.type(), ns);
-  return type.id() == ID_signedbv || type.id() == ID_unsignedbv ||
-         type.id() == ID_bool || type.id() == ID_c_bool;
+  return is_btor2_block_value_type(type);
 }
 } // namespace
 

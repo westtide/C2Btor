@@ -47,6 +47,7 @@ class optionst;
   OPT_CONFIG_PLATFORM \
   OPT_CONFIG_BACKEND \
   OPT_CONFIG_LIBRARY \
+  "(malloc-may-fail)(malloc-fail-null)" \
   OPT_GOTO_CHECK \
   OPT_XML_INTERFACE \
   OPT_JSON_INTERFACE \
@@ -57,25 +58,33 @@ class optionst;
   "(goto-btor2-merge-bads)(goto-btor2-no-merge-bads)" \
   "(goto-btor2-lbe)(goto-btor2-no-lbe)" \
   "(goto-btor2-slice-property)(goto-btor2-no-slice-property)" \
+  "(goto-btor2-auto-optimize)(goto-btor2-no-auto-optimize)" \
   "(goto-btor2-initialization):" \
   "(goto-btor2-scalar-slice):" \
   "(goto-btor2-optimize-state)(goto-btor2-no-optimize-state)" \
-  "(goto-btor2-logical-arrays)" \
+  "(goto-btor2-path-sensitive-constants)(goto-btor2-path-sensitive-sets)(goto-btor2-path-sensitive-guards)" \
+  "(goto-btor2-no-path-sensitive-guards)" \
+  "(goto-btor2-logical-arrays)(goto-btor2-no-logical-arrays)" \
+  "(goto-btor2-no-native-index-reduction)" \
+  "(goto-btor2-no-pointer-tag-pruning)" \
   "(goto-btor2-scalar-blocks)" \
   "(goto-btor2-no-scalar-blocks)" \
-  "(goto-btor2-array-blocks)" \
-  "(goto-btor2-array-loop-summary)" \
-  "(goto-btor2-scalar-loop-summary)" \
+  "(goto-btor2-array-blocks)(goto-btor2-no-array-blocks)" \
+  "(goto-btor2-array-loop-summary)(goto-btor2-no-array-loop-summary)" \
+  "(goto-btor2-no-array-pointwise)" \
+  "(goto-btor2-polynomial-invariants)(goto-btor2-no-polynomial-invariants)" \
+  "(goto-btor2-range-cast-lifting)(goto-btor2-no-range-cast-lifting)" \
+  "(goto-btor2-scalar-loop-summary)(goto-btor2-no-scalar-loop-summary)" \
   "(goto-btor2-no-array-optimizations)" \
-  "(goto-btor2-symbolic-heap)" \
-  "(goto-btor2-symbolic-heap-arrays)" \
-  "(goto-btor2-symbolic-heap-wide-offsets)" \
+  "(goto-btor2-symbolic-heap)(goto-btor2-no-symbolic-heap)" \
+  "(goto-btor2-symbolic-heap-arrays)(goto-btor2-no-symbolic-heap-arrays)" \
+  "(goto-btor2-symbolic-heap-wide-offsets)(goto-btor2-no-symbolic-heap-wide-offsets)" \
   "(goto-btor2-symbolic-heap-bv-array-fallback)" \
-  "(goto-btor2-symbolic-heap-compact)" \
+  "(goto-btor2-symbolic-heap-compact)(goto-btor2-no-symbolic-heap-compact)" \
   "(array):(array-mixed-threshold-bits):" \
   "(memory):(memory-object-max-bytes):" \
   OPT_SHOW_PROPERTIES \
-  "(show-symbol-table)(show-parse-tree)" \
+  "(show-symbol-table)(show-parse-tree)(show-goto-functions)" \
   "(drop-unused-functions)" \
   "(property):(stop-on-fail)(trace)" \
   "(verbosity):(no-library)" \
@@ -118,7 +127,8 @@ public:
   /// This function sets up the default analysis checks as discussed
   /// in RFC https://github.com/diffblue/cbmc/issues/7975.
   static void set_default_analysis_flags(optionst &, const bool enabled);
-  static bool process_goto_program(goto_modelt &, const optionst &, messaget &);
+  static bool process_goto_program(
+    goto_modelt &, const optionst &, messaget &, bool *inconclusive = nullptr);
 
   static int get_goto_program(
     goto_modelt &,

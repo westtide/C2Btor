@@ -7,9 +7,13 @@ Author: Daniel Kroening, kroening@kroening.com
 \*******************************************************************/
 
 #include "cprover_library.h"
+#include "floating_library_constants.h"
 
+#include <util/arith_tools.h>
 #include <util/config.h>
 #include <util/cprover_prefix.h>
+#include <util/c_types.h>
+#include <util/std_types.h>
 #include <util/symbol_table_base.h>
 
 #include "ansi_c_language.h"
@@ -51,6 +55,43 @@ static std::string get_cprover_library_text(
   if(config.ansi_c.simple_invalid_pointer_model)
     library_text << "#define " CPROVER_PREFIX
                     "DFCC_SIMPLE_INVALID_POINTER_MODEL\n";
+
+  // Read the original task's enums when available. On a native Linux build
+  // these equal the system headers; on a development host this also prevents
+  // e.g. Linux FE_UPWARD=0x800 from becoming a macOS rounding-mode request.
+  bool math_included = false, fenv_included = false;
+  for(const auto name : floating_library_constants)
+  {
+    const auto environment = symbol_table.lookup("__CPROVER_rounding_mode");
+    if(!environment)
+      continue;
+    const auto value = environment->location.get(
+      std::string("c2btor_library_") + name);
+    if(value.empty())
+      continue;
+    auto &included = name[1] == 'P' ? math_included : fenv_included;
+    if(!included)
+    {
+      library_text << (name[1] == 'P' ? "#include <math.h>\n"
+                                    : "#include <fenv.h>\n");
+      included = true;
+    }
+    library_text << "#undef " << name << "\n#define " << name << " "
+                 << value << "\n";
+  }
+
+  // Preprocessed tasks carry their original libc ABI, which need not match
+  // the host running the converter (e.g. a Linux .i file on macOS).
+  const auto classify = symbol_table.symbols.find("__fpclassify");
+  if(
+    classify != symbol_table.symbols.end() &&
+    classify->second.type.id() == ID_code)
+  {
+    const auto &parameters = to_code_type(classify->second.type).parameters();
+    if(
+      parameters.size() == 1 && parameters.front().type() == long_double_type())
+      library_text << "#define __CPROVER_FPCLASSIFY_LONG_DOUBLE\n";
+  }
 
   // cprover_library.inc may not have been generated when running Doxygen, thus
   // make Doxygen skip this part

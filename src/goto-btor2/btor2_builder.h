@@ -29,6 +29,7 @@ Authors: C2BTOR contributors; CBMC attribution is retained in LICENSES/
 
 #include <iosfwd>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -211,6 +212,11 @@ public:
   {
     return nid != 0 && nid < next_nid && removed_nodes.count(nid) == 0;
   }
+
+  /// Packed bit-vector value of a literal constant, normalized to its width.
+  /// In particular, float-circuit unpacking must preserve constant bits as
+  /// Boolean constants rather than inventing symbolic literals for slices.
+  std::optional<mp_integer> constant_value(btor2_nid_t nid) const;
 
   /// 设置状态变量的下一个值
   /// 定义状态转换函数：state' = value
@@ -438,6 +444,17 @@ private:
 
   /// 添加一行指令并返回其节点 ID
   btor2_nid_t add_line(const std::string &line);
+
+  /// Share immutable expressions only. Inputs, states, transitions and named
+  /// observations deliberately bypass this table and retain their identities.
+  btor2_nid_t intern_expression(const std::string &line);
+  std::map<std::string, btor2_nid_t> expressions;
+  std::map<btor2_nid_t, std::size_t> bitvec_widths;
+  std::map<btor2_nid_t, mp_integer> constants;
+  btor2_nid_t literal_constant(
+    btor2_nid_t sort,
+    const mp_integer &value,
+    const std::string &line);
 
   /// 添加原始行（用于注释）
   void add_raw_line(const std::string &line);

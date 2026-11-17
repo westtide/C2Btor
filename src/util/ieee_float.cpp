@@ -1078,13 +1078,16 @@ ieee_floatt &ieee_floatt::operator/=(const ieee_floatt &other)
   }
 
   exponent-=other.exponent;
-  fraction*=power(2, spec.f);
-
-  // to account for error
-  fraction*=power(2, spec.f);
-  exponent-=spec.f;
-
-  fraction/=other.fraction;
+  // Keep guard bits even for the smallest subnormal numerator. Truncating
+  // the integer quotient without its remainder used to lose inexactness
+  // before align(), notably for directed rounding of subnormal operands.
+  fraction *= power(2, 2 * spec.f + 4);
+  exponent -= spec.f + 4;
+  mp_integer quotient, remainder;
+  BigInt::div(fraction, other.fraction, quotient, remainder);
+  fraction = std::move(quotient);
+  if(remainder != 0)
+    fraction = bitwise_or(fraction, mp_integer(1));
 
   if(other.sign_flag)
     negate();

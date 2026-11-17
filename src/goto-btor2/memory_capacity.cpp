@@ -816,7 +816,9 @@ public:
   memory_capacity_boundst run(
     const goto_programt &program,
     const std::map<irep_idt, exprt> &sizes,
-    bool collect_condition_intervals)
+    bool collect_condition_intervals,
+    const scalar_point_range_queriest *point_queries = nullptr,
+    scalar_point_range_mapt *point_ranges = nullptr)
   {
     arbitrary_pointer_inputs = has_arbitrary_pointer_input(program, ns);
     std::vector<goto_programt::const_targett> instructions;
@@ -987,6 +989,15 @@ public:
       const auto &ins = *instructions[i];
       if(!before[i].reachable)
         continue;
+      if(point_queries && point_ranges)
+      {
+        const auto queries = point_queries->find(&ins);
+        if(queries != point_queries->end())
+          for(const auto &expr : queries->second)
+            if(const auto interval = evaluate(expr, before[i]))
+              (*point_ranges)[&ins].emplace(
+                expr, std::make_pair(interval->lower, interval->upper));
+      }
       if(collect_condition_intervals && ins.is_assign())
         if(const auto pointer = indirect_pointer(ins.assign_lhs()))
           if(known_roots(*pointer, before[i]).empty())
@@ -1073,6 +1084,144 @@ memory_capacity_boundst infer_memory_capacity(
 {
   return capacity_analysist(ns).run(
     program, object_sizes, collect_condition_intervals);
+}
+
+scalar_point_range_reportt infer_scalar_point_ranges(
+  const goto_programt &program,
+  const namespacet &ns,
+  const scalar_point_range_queriest &queries)
+{
+  scalar_point_range_reportt report;
+  if(program.instructions.empty())
+  {
+    report.skipped_reason = "empty program";
+    return report;
+  }
+  const auto scalar_type = [](const typet &type)
+  {
+    return !type.get_bool(ID_C_volatile) && !type.get_bool(ID_C_atomic) &&
+           (type.id() == ID_bool ||
+            ((type.id() == ID_signedbv || type.id() == ID_unsignedbv) &&
+             to_bitvector_type(type).get_width() > 0));
+  };
+  std::set<irep_idt> checked_initializers;
+  const auto check = [&](const auto &self, const exprt &expr, bool root_sample) -> bool
+  {
+    if(!scalar_type(expr.type()))
+      return false;
+    if(expr.id() == ID_side_effect)
+      return root_sample && expr.get(ID_statement) == ID_nondet &&
+             expr.operands().empty();
+    if(expr.id() == ID_symbol)
+    {
+      const symbolt *symbol = nullptr;
+      const auto &id = to_symbol_expr(expr).get_identifier();
+      if(!ns.lookup(id, symbol) && symbol)
+      {
+        if(!scalar_type(symbol->type))
+          return false;
+        if(symbol->is_static_lifetime && symbol->value.is_not_nil() &&
+           checked_initializers.insert(id).second &&
+           !self(self, symbol->value, true))
+          return false;
+      }
+      return expr.operands().empty();
+    }
+    if(expr.id() == ID_constant)
+      return expr.operands().empty();
+    const auto &ops = expr.operands();
+    if(expr.id() == ID_typecast)
+    {
+      if(ops.size() != 1)
+        return false;
+    }
+    else if(expr.id() == ID_unary_minus)
+    {
+      if(ops.size() != 1 || expr.type().id() == ID_bool ||
+         ops[0].type() != expr.type())
+        return false;
+    }
+    else if(expr.id() == ID_plus || expr.id() == ID_minus || expr.id() == ID_mult)
+    {
+      if(ops.size() < 2 || expr.type().id() == ID_bool ||
+         !std::all_of(ops.begin(), ops.end(),
+           [&](const exprt &op) { return op.type() == expr.type(); }))
+        return false;
+    }
+    else if(expr.id() == ID_if)
+    {
+      if(ops.size() != 3 || ops[0].type().id() != ID_bool ||
+         ops[1].type() != expr.type() || ops[2].type() != expr.type())
+        return false;
+    }
+    else if(expr.id() == ID_not || expr.id() == ID_and || expr.id() == ID_or)
+    {
+      if(expr.type().id() != ID_bool || ops.empty() ||
+         (expr.id() == ID_not && ops.size() != 1) ||
+         !std::all_of(ops.begin(), ops.end(),
+           [](const exprt &op) { return op.type().id() == ID_bool; }))
+        return false;
+    }
+    else if(expr.id() == ID_equal || expr.id() == ID_notequal ||
+            expr.id() == ID_lt || expr.id() == ID_le ||
+            expr.id() == ID_gt || expr.id() == ID_ge)
+    {
+      if(expr.type().id() != ID_bool || ops.size() != 2 ||
+         ops[0].type() != ops[1].type())
+        return false;
+    }
+    else
+      return false;
+    return std::all_of(ops.begin(), ops.end(),
+      [&](const exprt &operand) { return self(self, operand, false); });
+  };
+  std::set<const goto_programt::instructiont *> instructions;
+  for(const auto &instruction : program.instructions)
+    instructions.insert(&instruction);
+  for(const auto &instruction : program.instructions)
+  {
+    bool valid = true;
+    if(instruction.is_assign())
+      valid = instruction.assign_lhs().id() == ID_symbol &&
+              instruction.assign_lhs().type() == instruction.assign_rhs().type() &&
+              check(check, instruction.assign_lhs(), false) &&
+              check(check, instruction.assign_rhs(), true);
+    else if(instruction.is_decl())
+      valid = check(check, instruction.decl_symbol(), false);
+    else if(instruction.is_dead())
+      valid = check(check, instruction.dead_symbol(), false);
+    else if(instruction.is_set_return_value())
+      valid = std::all_of(
+        instruction.code().operands().begin(), instruction.code().operands().end(),
+        [&](const exprt &operand) { return check(check, operand, false); });
+    else if(!instruction.is_goto() && !instruction.is_assume() &&
+            !instruction.is_assert() && !instruction.is_skip() &&
+            !instruction.is_location() && !instruction.is_end_function())
+      valid = false;
+    if(instruction.has_condition())
+      valid = valid && instruction.condition().type().id() == ID_bool &&
+              check(check, instruction.condition(), true);
+    for(const auto &target : instruction.targets)
+      valid = valid && target != program.instructions.end() &&
+              instructions.count(&*target) != 0;
+    if(!valid)
+    {
+      report.skipped_reason = "unsupported scalar range instruction or expression";
+      return report;
+    }
+  }
+  for(const auto &point : queries)
+  {
+    if(!instructions.count(point.first) ||
+       !std::all_of(point.second.begin(), point.second.end(),
+         [&](const exprt &expr) { return check(check, expr, false); }))
+    {
+      report.skipped_reason = "unsupported scalar range query";
+      return report;
+    }
+  }
+  capacity_analysist(ns).run(program, {}, false, &queries, &report.intervals);
+  return report;
 }
 
 mp_integer

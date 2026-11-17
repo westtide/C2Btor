@@ -4,10 +4,11 @@
 #ifndef CPROVER_GOTO_BTOR2_BTOR2_PROP_H
 #define CPROVER_GOTO_BTOR2_BTOR2_PROP_H
 
-#include "btor2_builder.h"
+#include <util/invariant.h>
 
 #include <solvers/prop/prop.h>
-#include <util/invariant.h>
+
+#include "btor2_builder.h"
 
 #include <map>
 #include <vector>
@@ -28,8 +29,11 @@ public:
     PRECONDITION(value != 0 && width != 0);
     bvt result;
     result.reserve(width);
+    const auto constant = builder.constant_value(value);
     for(std::size_t i = 0; i < width; ++i)
-      result.push_back(bind(builder.slice(bool_sort, value, i, i)));
+      result.push_back(
+        constant ? const_literal(((*constant >> i) % 2) != 0)
+                 : bind(builder.slice(bool_sort, value, i, i)));
     return result; // CBMC bvt stores the least significant bit first.
   }
 
@@ -41,6 +45,16 @@ public:
     if(failed)
       return 0;
     PRECONDITION(!bits.empty());
+    bool constant = true;
+    mp_integer value = 0;
+    for(std::size_t i = 0; i < bits.size(); ++i)
+      if(!bits[i].is_constant())
+        constant = false;
+      else if(bits[i].is_true())
+        value += mp_integer(1) << i;
+    if(constant)
+      return builder.constd(
+        builder.get_or_create_bitvec_sort(bits.size()), value);
     auto result = node(bits.back());
     for(std::size_t i = bits.size() - 1; i > 0; --i)
       result = builder.concat(
@@ -158,14 +172,24 @@ private:
   btor2_buildert &builder;
   const btor2_nid_t bool_sort;
   std::vector<btor2_nid_t> nodes;
+  std::map<btor2_nid_t, literalt> literals;
   std::map<literalt::var_not, btor2_nid_t> negated;
   bool failed = false;
 
   literalt bind(btor2_nid_t value)
   {
+    // Zero denotes a new unspecified Boolean, never a common expression.
+    if(value)
+    {
+      const auto found = literals.find(value);
+      if(found != literals.end())
+        return found->second;
+    }
     PRECONDITION(nodes.size() < literalt::unused_var_no());
     const literalt result(static_cast<literalt::var_not>(nodes.size()), false);
     nodes.push_back(value);
+    if(value)
+      literals.emplace(value, result);
     return result;
   }
 
